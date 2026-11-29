@@ -78,7 +78,19 @@ For Claude, Ctrl-O uses `claude --desktop --resume ID` in the recorded directory
 
 For GitHub Copilot CLI, Enter copies `cd -- 'PWD' && copilot --resume='ID'`. Both the working directory and session ID are shell-quoted. Copilot sessions use terminal resume; Ctrl-O and `--open` report that desktop opening is unavailable. This reads Copilot CLI history; VS Code Copilot Chat is listed separately as `VSCode`.
 
-For OpenCode, Enter copies `cd -- 'PWD' && OPENCODE_DB='DATABASE' opencode --standalone --session 'ses_ID'`. The command selects the scanned database and uses OpenCode v2's private server mode, so a shared background server cannot send it to a different store. Paths and IDs are shell-quoted. Ctrl-O and `--open` explain that these sessions resume in a terminal. OpenCode itself can create a session when a supplied ID no longer exists; a copied command cannot guarantee strict restoration after the saved session is deleted. See the [OpenCode CLI reference](https://opencode.ai/docs/cli).
+For OpenCode, **Ctrl-O opens the exact session in the native desktop app and its recorded workspace**. Install the bundled helper once, then restart OpenCode:
+
+```sh
+session-finder --install-opencode-helper
+```
+
+The helper uses OpenCode's experimental GUI plugin API (tested with desktop 2.4.2). It is installed under `$XDG_CONFIG_HOME/opencode/plugins/session-finder-opencode`, or `~/.config/opencode/plugins/session-finder-opencode`; no Node/npm installation or `opencode.json` edit is needed. An identical installation is left alone. Different existing helper files are preserved and reported, so move or back up that directory before installing an updated helper. Keep the plugin enabled in OpenCode's settings.
+
+Session Finder starts OpenCode through the OS's registered `opencode:` handler if needed. The helper creates its own private Unix socket under `$XDG_CACHE_HOME/session-finder/opencode/` (default `~/.cache/session-finder/opencode/`). Session Finder checks the socket permissions and sends the selected session ID and directory. The helper checks the desktop's builtin server for that existing session and workspace, opens its tab, and confirms the mounted session before Session Finder reports success. It never creates a replacement chat. Closing all windows on macOS is supported; the helper restores a window before opening the session.
+
+Custom database overrides affect discovery and terminal resume; connect the desktop to the same history database to open those sessions. A missing session, different workspace, disabled helper, or startup timeout reports an error. Stale sockets from a crashed app are skipped. Multiple live desktop helpers using the same cache directory produce an ambiguity error; close the extra app instance. Concurrent open requests are rejected while the first request is pending. The helper supports macOS and Linux with OpenCode's desktop URL handler registered; native QA currently covers macOS. Unix socket paths must fit within 103 bytes, so keep the absolute cache directory short enough to leave room for a 31-byte socket filename.
+
+Enter still copies `cd -- 'PWD' && OPENCODE_DB='DATABASE' opencode --standalone --session 'ses_ID'`. That command selects the scanned database and uses OpenCode v2's private server mode, so a shared background server cannot send it to a different store. Paths and IDs are shell-quoted. OpenCode's terminal CLI can create a session when a supplied ID no longer exists; a copied command cannot guarantee strict restoration after deletion. See the [OpenCode CLI reference](https://opencode.ai/docs/cli).
 
 For saved native VS Code chats, including Copilot, **Ctrl-O opens the exact chat in its recorded workspace**. This uses VS Code's built-in session route and needs no Session Finder helper extension or extra mode flag. Stable sessions use `code`; Insiders sessions use `code-insiders`. The opening command selects the source user-data directory, including a custom directory with the standard `User/workspaceStorage` layout, so it reads the correct saved chat. Multi-root workspaces keep their exact `.code-workspace` target.
 
@@ -152,7 +164,7 @@ SESSION_FINDER_CACHE=/path/to/private/index.json session-finder
 
 ## Tests
 
-Run parser tests with `cargo test`, and helper tests with `node --test cursor-extension/extension.test.js`.
+Run Rust tests with `cargo test`, and helper tests with `node --test cursor-extension/extension.test.js opencode-plugin/gui.test.cjs`. The OpenCode integration tests bind isolated local Unix sockets.
 
 ## Releasing
 
