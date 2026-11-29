@@ -210,7 +210,7 @@ The OpenCode integration tests bind isolated local Unix sockets under `/tmp`.
 
 ## Releasing
 
-The `Portable binaries` GitHub Actions workflow builds and tests all four release targets on pull requests and manual runs, uploading archives as workflow artifacts without publishing a release. CI checks fail if Linux binaries require an ELF interpreter or shared libraries, or if macOS binaries link non-system dylibs.
+The `CI` workflow runs formatting, Clippy, Rust tests, JS helper tests, runtime-dependency checks (`readelf` static musl on Linux, `otool -L` system dylibs on macOS), and the clean-environment smoke test on every pull request and push to `main`. The `Portable binaries` workflow runs on `v*` tags and manual (`workflow_dispatch`) runs: it invokes `CI` in `--release` mode, builds and verifies linkage for all four targets from scratch (without a build cache), and uploads archives (publishing only on tags). CI checks fail if Linux binaries require an ELF interpreter or shared libraries, or if macOS binaries link non-system dylibs.
 
 To publish a release:
 
