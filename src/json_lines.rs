@@ -1,3 +1,5 @@
+//! Line-by-line byte reader for JSONL files that reuses a single buffer and tolerates non-UTF-8 lines.
+
 use std::io::{self, BufRead};
 
 pub(crate) struct JsonLines<R> {

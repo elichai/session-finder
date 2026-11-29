@@ -9,6 +9,7 @@ use std::{
 const ID: &str = "ses_0123456789abcdefghijkl";
 
 struct Fixture {
+    _dir: tempfile::TempDir,
     root: PathBuf,
     db: PathBuf,
     cwd: PathBuf,
@@ -18,14 +19,11 @@ struct Fixture {
 impl Fixture {
     fn new(label: &str) -> Self {
         // macOS's default temporary directory leaves too little room for a Unix socket.
-        let root = PathBuf::from("/tmp").join(format!(
-            "sf-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("sf-{label}-"))
+            .tempdir_in("/tmp")
+            .unwrap();
+        let root = dir.path().to_path_buf();
         let db = root.join("data ' store/opencode.db");
         let cwd = root.join("work O'Brien; echo bad");
         fs::create_dir_all(db.parent().unwrap()).unwrap();
@@ -83,6 +81,7 @@ impl Fixture {
         .unwrap();
         fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
         Self {
+            _dir: dir,
             root,
             db,
             cwd,

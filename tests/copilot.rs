@@ -3,7 +3,8 @@ use std::process::Command;
 
 #[test]
 fn copilot_history_is_searchable_resumable_and_refreshed_automatically() {
-    let root = std::env::temp_dir().join(format!("session-copilot-{}", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     let state = root.join("copilot/session-state");
     let id = "work-task_123";
     let dir = state.join(id);
@@ -29,7 +30,7 @@ fn copilot_history_is_searchable_resumable_and_refreshed_automatically() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_session-finder"));
         command
             .args(args)
-            .env("HOME", &root)
+            .env("HOME", root)
             .env("COPILOT_HOME", root.join("copilot"))
             .env_remove("SESSION_FINDER_COPILOT_ROOT")
             .env("SESSION_FINDER_VSCODE_ROOT", root.join("missing"))
@@ -77,5 +78,4 @@ fn copilot_history_is_searchable_resumable_and_refreshed_automatically() {
         .contains("new request"));
     fs::remove_file(&file).unwrap();
     assert!(run(&["--list"], false).stdout.is_empty());
-    fs::remove_dir_all(root).unwrap();
 }

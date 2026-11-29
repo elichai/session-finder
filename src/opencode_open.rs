@@ -1,3 +1,5 @@
+//! Installer and Unix-socket client for the OpenCode desktop helper plugin.
+
 use crate::{opencode, Session};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -129,7 +131,7 @@ pub fn open(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
             .as_os_str()
             .as_encoded_bytes()
             .iter()
-            .any(|byte| byte.is_ascii_control())
+            .any(u8::is_ascii_control)
     {
         return Err("Invalid OpenCode session ID or workspace".into());
     }
@@ -162,9 +164,7 @@ pub fn open(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
             })
             .arg("opencode://session-finder")
             .status()
-            .map_err(|error| {
-                io::Error::new(error.kind(), [SETUP, " ", &error.to_string()].concat())
-            })?;
+            .map_err(|error| io::Error::new(error.kind(), format!("{SETUP} {error}")))?;
             if !status.success() {
                 return Err(SETUP.into());
             }
@@ -196,14 +196,12 @@ pub fn open(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     };
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| {
-            io::Error::other(["OpenCode write timeout: ", &error.to_string()].concat())
-        })?;
+        .map_err(|error| io::Error::other(format!("OpenCode write timeout: {error}")))?;
     // Configure timeouts before the helper can reply and close its end (Darwin rejects late socket options).
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.write_all(&request).map_err(|error| {
-        io::Error::other(["OpenCode request write: ", &error.to_string()].concat())
-    })?;
+    stream
+        .write_all(&request)
+        .map_err(|error| io::Error::other(format!("OpenCode request write: {error}")))?;
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut response = Vec::new();
     loop {

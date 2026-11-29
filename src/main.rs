@@ -15,17 +15,30 @@ mod vscode_open;
 mod vscode_remote;
 
 use args::{Action, Args};
+use percent_encoding::{percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, IsTerminal, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CACHE_VERSION: u8 = 6;
+
+/// RFC 3986 unreserved characters (`A-Za-z0-9-._~`) stay literal.
+const URI_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// Like `URI_COMPONENT`, keeping `/` literal for URI paths (matching VS Code's `URI.toString()`).
+const URI_PATH: &AsciiSet = &URI_COMPONENT.remove(b'/');
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub enum Source {
@@ -40,11 +53,23 @@ pub enum Source {
 #[derive(Deserialize)]
 pub(crate) struct BorrowedStr<'a>(#[serde(borrow)] pub(crate) Cow<'a, str>);
 
+impl<'a> BorrowedStr<'a> {
+    pub(crate) fn from_raw(raw: &'a RawValue) -> Option<Self> {
+        serde_json::from_str(raw.get()).ok()
+    }
+}
+
 impl std::ops::Deref for BorrowedStr<'_> {
     type Target = str;
 
     fn deref(&self) -> &str {
         &self.0
+    }
+}
+
+impl Display for BorrowedStr<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -61,6 +86,80 @@ pub struct Session {
     pub archived: bool,
     #[serde(default)]
     pub vscode: Option<vscode::Context>,
+}
+
+impl Session {
+    /// Appends a user or assistant message, capturing the first non-blank user turn as `preview`.
+    pub(crate) fn push_message(&mut self, text: &str, assistant: bool) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if !assistant && self.preview.is_empty() {
+            self.preview = text.chars().take(240).collect();
+        }
+        append_line(
+            if assistant {
+                &mut self.assistant_text
+            } else {
+                &mut self.search_text
+            },
+            text,
+        );
+    }
+
+    pub(crate) fn push_search_text(&mut self, text: &str) {
+        append_line(&mut self.search_text, text);
+    }
+}
+
+pub(crate) fn append_line(target: &mut String, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    if !target.is_empty() {
+        target.push('\n');
+    }
+    target.push_str(text);
+}
+
+/// Returns true only for canonical hyphenated 36-character UUID strings.
+pub(crate) fn is_uuid(value: &str) -> bool {
+    value.len() == 36 && uuid::Uuid::try_parse(value).is_ok()
+}
+
+pub(crate) fn percent_encode_component(bytes: &[u8]) -> impl Display + '_ {
+    percent_encode(bytes, URI_COMPONENT)
+}
+
+pub(crate) fn percent_encode_path(bytes: &[u8]) -> impl Display + '_ {
+    percent_encode(bytes, URI_PATH)
+}
+
+/// Returns a file's modification time in Unix seconds (negative for pre-1970 timestamps).
+pub(crate) fn file_modified_secs(path: &Path) -> io::Result<i64> {
+    let modified = fs::metadata(path)?.modified()?;
+    Ok(match modified.duration_since(UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).unwrap_or(i64::MAX),
+        Err(error) => -i64::try_from(error.duration().as_secs()).unwrap_or(i64::MAX),
+    })
+}
+
+/// Opens a SQLite database read-only inside a transaction so queries read one consistent
+/// snapshot (including committed WAL updates) without writing to or creating the file.
+pub(crate) fn open_readonly_snapshot(database: &Path) -> io::Result<Option<rusqlite::Connection>> {
+    if !database.try_exists()? {
+        return Ok(None);
+    }
+    let connection =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(io::Error::other)?;
+    connection
+        .busy_timeout(Duration::from_millis(200))
+        .map_err(io::Error::other)?;
+    connection
+        .execute_batch("BEGIN")
+        .map_err(io::Error::other)?;
+    Ok(Some(connection))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -93,6 +192,40 @@ enum SelectionAction {
     OpenGui,
 }
 
+const HELP: &str = "\
+Usage: session-finder [--fuzzy] [--list | --print SESSION_ID | --open SESSION_ID] [--rebuild]
+       session-finder --install-opencode-helper
+
+Search local Claude, Codex, Copilot CLI, OpenCode, VS Code chat, and Cursor sessions, most recent first.
+VS Code includes Copilot and other native Chat participants.
+Search matches the typed phrase; --fuzzy enables loose subsequence matching.
+Both modes use literal characters and smart case, without extended-search operators.
+Enter copies the resume command. Ctrl-O opens a supported app session. Esc cancels.
+Copilot CLI sessions resume in a terminal; use Enter or --print.
+OpenCode: Ctrl-O opens the native desktop session after --install-opencode-helper.
+Enter copies an OpenCode v2 terminal resume command.
+VS Code native chats open in their recorded workspace, including saved .code-workspace files.
+Enter copies a resume command; Ctrl-O opens the exact native chat without a helper extension.
+Recovery-only transcripts and unknown workspaces retain workspace-opening commands.
+VS Code titles, workspace targets, and participant IDs are always searchable.
+Ctrl-A toggles assistant-answer search (off initially). Ctrl-R refreshes history.
+The bottom pane shows a highlighted matching passage. Requires fzf 0.71.0 or later.
+Assistant answers are always indexed in the private plaintext cache.
+Cursor opening requires the local Session Finder helper extension.
+
+SESSION_FINDER_CACHE sets the private cache file path.
+SESSION_FINDER_CLAUDE_ROOT, SESSION_FINDER_CODEX_ROOT, and
+SESSION_FINDER_CODEX_ARCHIVE_ROOT override history roots.
+SESSION_FINDER_COPILOT_ROOT overrides Copilot's session-state directory.
+Otherwise Copilot uses $COPILOT_HOME/session-state or ~/.copilot/session-state.
+SESSION_FINDER_VSCODE_ROOT sets VS Code workspaceStorage directories (colon-separated).
+Otherwise VS Code uses desktop, Insiders, and Remote server locations under $HOME.
+The sibling globalStorage/emptyWindowChatSessions directory is also read.
+SESSION_FINDER_CURSOR_DB overrides Cursor's local history database.
+SESSION_FINDER_OPENCODE_DB overrides OpenCode's SQLite database.
+Otherwise OpenCode uses $OPENCODE_DB or opencode/opencode.db under $XDG_DATA_HOME or ~/.local/share.
+";
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("session-finder: {error}");
@@ -103,13 +236,20 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse(std::env::args().skip(1))?;
     match &args.action {
+        Action::Help => {
+            print!("{HELP}");
+            return Ok(());
+        }
         Action::PickerHeader => {
             picker::print_header();
             return Ok(());
         }
         Action::InstallOpenCodeHelper => {
             let directory = opencode_open::install()?;
-            println!("Installed OpenCode desktop helper at {}. Restart OpenCode once, then use Ctrl-O or --open.", directory.display());
+            println!(
+                "Installed OpenCode desktop helper at {}. Restart OpenCode once, then use Ctrl-O or --open.",
+                directory.display()
+            );
             return Ok(());
         }
         Action::PickerPreview { path, fuzzy, query } => {
@@ -117,86 +257,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => (),
     }
-    if args.action == Action::Help {
-        print!(concat!(
-            "Usage: session-finder [--fuzzy] [--list | --print SESSION_ID | --open SESSION_ID] [--rebuild]\n\n",
-            "       session-finder --install-opencode-helper\n\n",
-            "Search local Claude, Codex, Copilot CLI, OpenCode, VS Code chat, and Cursor sessions, most recent first.\n",
-            "VS Code includes Copilot and other native Chat participants.\n",
-            "Search matches the typed phrase; --fuzzy enables loose subsequence matching.\n",
-            "Both modes use literal characters and smart case, without extended-search operators.\n",
-            "Enter copies the resume command. Ctrl-O opens a supported app session. Esc cancels.\n",
-            "Copilot CLI sessions resume in a terminal; use Enter or --print.\n",
-            "OpenCode: Ctrl-O opens the native desktop session after --install-opencode-helper.\n",
-            "Enter copies an OpenCode v2 terminal resume command.\n",
-            "VS Code native chats open in their recorded workspace, including saved .code-workspace files.\n",
-            "Enter copies a resume command; Ctrl-O opens the exact native chat without a helper extension.\n",
-            "Recovery-only transcripts and unknown workspaces retain workspace-opening commands.\n",
-            "VS Code titles, workspace targets, and participant IDs are always searchable.\n",
-            "Ctrl-A toggles assistant-answer search (off initially). Ctrl-R refreshes history.\n",
-            "The bottom pane shows a highlighted matching passage. Requires fzf 0.71.0 or later.\n",
-            "Assistant answers are always indexed in the private plaintext cache.\n",
-            "Cursor opening requires the local Session Finder helper extension.\n\n",
-            "SESSION_FINDER_CACHE sets the private cache file path.\n",
-            "SESSION_FINDER_CLAUDE_ROOT, SESSION_FINDER_CODEX_ROOT, and\n",
-            "SESSION_FINDER_CODEX_ARCHIVE_ROOT override history roots.\n",
-            "SESSION_FINDER_COPILOT_ROOT overrides Copilot's session-state directory.\n",
-            "Otherwise Copilot uses $COPILOT_HOME/session-state or ~/.copilot/session-state.\n",
-            "SESSION_FINDER_VSCODE_ROOT sets VS Code workspaceStorage directories (colon-separated).\n",
-            "Otherwise VS Code uses desktop, Insiders, and Remote server locations under $HOME.\n",
-            "The sibling globalStorage/emptyWindowChatSessions directory is also read.\n",
-            "SESSION_FINDER_CURSOR_DB overrides Cursor's local history database.\n",
-            "SESSION_FINDER_OPENCODE_DB overrides OpenCode's SQLite database.\n",
-            "Otherwise OpenCode uses $OPENCODE_DB or opencode/opencode.db under $XDG_DATA_HOME or ~/.local/share.\n",
-        ));
-        return Ok(());
-    }
 
     let history = History::from_env()?;
     let sessions = history.load(args.rebuild)?;
-    if args.action == Action::PickerRows {
-        picker::write_rows(&sessions, &mut io::stdout().lock())?;
-        return Ok(());
-    }
-    if args.action == Action::List {
-        for session in &sessions {
-            println!(
-                "{}\t{}\t{}\t{}\t{}",
-                session.updated,
-                display_source(session),
-                session.id,
-                session.cwd.display(),
-                clean(&session.preview, 100)
-            );
+    match &args.action {
+        Action::PickerRows => {
+            picker::write_rows(&sessions, &mut io::stdout().lock())?;
+            return Ok(());
         }
-        return Ok(());
-    }
-    if let Action::Print(id) | Action::Open(id) = &args.action {
-        let qualified = id.contains(':')
-            && sessions
-                .iter()
-                .any(|session| picker::identity(session) == *id);
-        let mut matches = sessions.iter().filter(|session| {
-            if qualified {
-                picker::identity(session) == *id
-            } else {
-                session.id == *id
+        Action::List => {
+            for session in &sessions {
+                println!(
+                    "{}\t{}\t{}\t{}\t{}",
+                    session.updated,
+                    display_source(session),
+                    session.id,
+                    session.cwd.display(),
+                    clean(&session.preview, 100)
+                );
             }
-        });
-        let session = match (matches.next(), matches.count()) {
-            (Some(session), 0) => session,
-            (first, remaining) => {
-                let count = usize::from(first.is_some()) + remaining;
-                return Err(format!("expected one session for {id}, found {count}").into());
-            }
-        };
-        if matches!(args.action, Action::Open(_)) {
-            return open_gui(session);
+            return Ok(());
         }
-        warn_if_missing(session);
-        println!("{}", resume_command(session)?);
-        return Ok(());
+        Action::Print(id) | Action::Open(id) => {
+            let session = find_unique_session(&sessions, id)?;
+            if matches!(args.action, Action::Open(_)) {
+                return open_gui(session);
+            }
+            warn_if_missing(session);
+            println!("{}", resume_command(session)?);
+            return Ok(());
+        }
+        Action::Pick => (),
+        Action::Help
+        | Action::PickerHeader
+        | Action::InstallOpenCodeHelper
+        | Action::PickerPreview { .. } => unreachable!(),
     }
+
     if sessions.is_empty() {
         return Err(
             "no Claude, Codex, Copilot CLI, OpenCode, VS Code chat, or Cursor sessions found"
@@ -217,24 +314,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     warn_if_missing(session);
     let command = resume_command(session)?;
-    let copied = match Command::new("pbcopy").stdin(Stdio::piped()).spawn() {
-        Ok(mut child) => {
-            let written = child
-                .stdin
-                .take()
-                .is_some_and(|mut stdin| stdin.write_all(command.as_bytes()).is_ok());
-            let exited = child.wait().is_ok_and(|status| status.success());
-            written && exited
-        }
-        Err(_) => false,
-    };
-    if copied {
+    if copy_to_clipboard(&command) {
         eprintln!("Copied resume command to clipboard.");
     } else {
         eprintln!("Clipboard unavailable; command is printed below.");
     }
     println!("{command}");
     Ok(())
+}
+
+fn find_unique_session<'a>(sessions: &'a [Session], id: &str) -> Result<&'a Session, String> {
+    let qualified = id.contains(':') && sessions.iter().any(|s| picker::identity(s) == id);
+    let mut matches = sessions.iter().filter(|session| {
+        if qualified {
+            picker::identity(session) == id
+        } else {
+            session.id == id
+        }
+    });
+    match (matches.next(), matches.count()) {
+        (Some(session), 0) => Ok(session),
+        (first, remaining) => {
+            let count = usize::from(first.is_some()) + remaining;
+            Err(format!("expected one session for {id}, found {count}"))
+        }
+    }
+}
+
+fn copy_to_clipboard(text: &str) -> bool {
+    let Ok(mut child) = Command::new("pbcopy").stdin(Stdio::piped()).spawn() else {
+        return false;
+    };
+    let written = child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+    let exited = child.wait().is_ok_and(|status| status.success());
+    written && exited
 }
 
 impl History {
@@ -286,11 +402,15 @@ impl History {
         let mut previous = old.entries;
         let mut next = HashMap::with_capacity(previous.len());
         let mut changed = 0;
-        let mut roots = vec![
+
+        type FileScanner = fn(&Path) -> session_files::SessionFiles;
+        type FileParser = fn(&Path) -> io::Result<Option<Session>>;
+
+        let mut roots: Vec<(&Path, FileScanner, FileParser, bool)> = vec![
             (
                 &self.claude_root,
-                claude::session_files as fn(&Path) -> session_files::SessionFiles,
-                claude::parse_file as fn(&Path) -> io::Result<Option<Session>>,
+                claude::session_files,
+                claude::parse_file,
                 false,
             ),
             (
@@ -314,12 +434,13 @@ impl History {
         ];
         roots.extend(self.vscode_roots.iter().map(|root| {
             (
-                root,
-                vscode::session_files as _,
-                vscode::parse_file as _,
+                root.as_path(),
+                vscode::session_files as FileScanner,
+                vscode::parse_file as FileParser,
                 false,
             )
         }));
+
         for (root, files, parse, archived) in roots {
             for path in files(root) {
                 let Ok(meta) = fs::metadata(&path) else {
@@ -389,20 +510,14 @@ impl History {
                 eprintln!("Indexed {changed} changed session files.");
             }
         }
-        let cursor_sessions = match cursor::scan(&self.cursor_db) {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                eprintln!("Could not read Cursor history: {error}");
-                Vec::new()
-            }
-        };
-        let opencode_sessions = match opencode::scan(&self.opencode_db) {
-            Ok(sessions) => sessions,
-            Err(error) => {
-                eprintln!("Could not read OpenCode history: {error}");
-                Vec::new()
-            }
-        };
+        let cursor_sessions = cursor::scan(&self.cursor_db).unwrap_or_else(|error| {
+            eprintln!("Could not read Cursor history: {error}");
+            Vec::new()
+        });
+        let opencode_sessions = opencode::scan(&self.opencode_db).unwrap_or_else(|error| {
+            eprintln!("Could not read OpenCode history: {error}");
+            Vec::new()
+        });
         let sessions = merge_sessions(
             cache
                 .entries
@@ -429,6 +544,16 @@ impl History {
     }
 }
 
+fn vscode_priority(session: &Session) -> (vscode::StorageFormat, i64, Option<&Path>, Option<&str>) {
+    let context = session.vscode.as_ref();
+    (
+        context.map_or(vscode::StorageFormat::Transcript, |c| c.format),
+        session.updated,
+        context.and_then(|c| c.target.as_deref()),
+        context.map(|c| c.editor.command()),
+    )
+}
+
 fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
     let parts = parts.into_iter();
     let mut merged: HashMap<(Source, String), Session> =
@@ -441,22 +566,7 @@ fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
             }
             Some(existing) => {
                 if part.source == Source::VsCode {
-                    let candidate = part.vscode.as_ref();
-                    let current = existing.vscode.as_ref();
-                    let candidate_key = (
-                        candidate
-                            .map_or(vscode::StorageFormat::Transcript, |context| context.format),
-                        part.updated,
-                        candidate.and_then(|context| context.target.as_ref()),
-                        candidate.map(|context| context.editor.command()),
-                    );
-                    let current_key = (
-                        current.map_or(vscode::StorageFormat::Transcript, |context| context.format),
-                        existing.updated,
-                        current.and_then(|context| context.target.as_ref()),
-                        current.map(|context| context.editor.command()),
-                    );
-                    if candidate_key > current_key {
+                    if vscode_priority(&part) > vscode_priority(existing) {
                         *existing = part;
                     }
                     continue;
@@ -465,20 +575,16 @@ fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
                     std::mem::swap(existing, &mut part);
                 }
                 existing.archived &= part.archived;
-                if !part.search_text.is_empty() && !existing.search_text.contains(&part.search_text)
-                {
-                    if !existing.search_text.is_empty() {
-                        existing.search_text.push('\n');
+                for (dst, src) in [
+                    (&mut existing.search_text, &part.search_text),
+                    (&mut existing.assistant_text, &part.assistant_text),
+                ] {
+                    if !src.is_empty() && !dst.contains(src.as_str()) {
+                        if !dst.is_empty() {
+                            dst.push('\n');
+                        }
+                        dst.push_str(src);
                     }
-                    existing.search_text.push_str(&part.search_text);
-                }
-                if !part.assistant_text.is_empty()
-                    && !existing.assistant_text.contains(&part.assistant_text)
-                {
-                    if !existing.assistant_text.is_empty() {
-                        existing.assistant_text.push('\n');
-                    }
-                    existing.assistant_text.push_str(&part.assistant_text);
                 }
             }
         }
@@ -513,21 +619,17 @@ fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
         .recursive(true)
         .mode(0o700)
         .create(parent)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let tmp = path.with_extension(format!("tmp-{}-{stamp}", std::process::id()));
-    let file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)?;
-    let mut file = BufWriter::new(file);
-    serde_json::to_writer(&mut file, cache)?;
-    file.flush()?;
-    file.get_ref().sync_all()?;
-    fs::rename(tmp, path)
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".index-")
+        .tempfile_in(parent)?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer(&mut writer, cache)?;
+        writer.flush()?;
+    }
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn gui_command(session: &Session) -> Result<Command, &'static str> {
@@ -537,28 +639,29 @@ fn gui_command(session: &Session) -> Result<Command, &'static str> {
     if session.source == Source::VsCode {
         return vscode_open::command(session, true);
     }
-    if !codex::is_uuid(&session.id) {
+    if !is_uuid(&session.id) {
         return Err("session has an invalid ID");
     }
-    let mut command = match session.source {
-        Source::Claude => Command::new("claude"),
-        Source::Codex | Source::Cursor => Command::new("open"),
-        Source::Copilot | Source::OpenCode | Source::VsCode => unreachable!(),
-    };
-    match session.source {
+    let command = match session.source {
         Source::Claude => {
+            let mut command = Command::new("claude");
             command
                 .current_dir(&session.cwd)
                 .args(["--desktop", "--resume", &session.id]);
+            command
         }
         Source::Codex => {
+            let mut command = Command::new("open");
             command.arg(format!("codex://threads/{}", session.id));
+            command
         }
         Source::Cursor => {
+            let mut command = Command::new("open");
             command.arg(cursor_url(session));
+            command
         }
         Source::Copilot | Source::OpenCode | Source::VsCode => unreachable!(),
-    }
+    };
     Ok(command)
 }
 
@@ -605,28 +708,11 @@ fn open_gui(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn cursor_url(session: &Session) -> String {
-    const PREFIX: &str = "cursor://session-finder.cursor-session-opener/open?id=";
-    let cwd = session.cwd.as_os_str().as_encoded_bytes();
-    let mut url =
-        String::with_capacity(PREFIX.len() + session.id.len() + "&cwd=".len() + cwd.len());
-    url.push_str(PREFIX);
-    url.push_str(&session.id);
-    url.push_str("&cwd=");
-    push_url_encoded(&mut url, cwd);
-    url
-}
-
-fn push_url_encoded(url: &mut String, bytes: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &byte in bytes {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            url.push(char::from(byte));
-        } else {
-            url.push('%');
-            url.push(char::from(HEX[usize::from(byte >> 4)]));
-            url.push(char::from(HEX[usize::from(byte & 15)]));
-        }
-    }
+    format!(
+        "cursor://session-finder.cursor-session-opener/open?id={}&cwd={}",
+        session.id,
+        percent_encode_component(session.cwd.as_os_str().as_encoded_bytes())
+    )
 }
 
 fn source_name(source: Source) -> &'static str {
@@ -652,11 +738,14 @@ fn display_source(session: &Session) -> &'static str {
     }
 }
 
-fn age(updated: i64) -> String {
-    let now = SystemTime::now()
+fn now_secs() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs() as i64;
+        .as_secs() as i64
+}
+
+fn age(updated: i64, now: i64) -> String {
     let seconds = now.saturating_sub(updated).max(0);
     if seconds < 60 {
         "now".into()
@@ -679,12 +768,8 @@ fn clean(value: &str, limit: usize) -> String {
         .to_owned()
 }
 
-fn display_cwd(path: &Path) -> String {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let text = match home
-        .as_deref()
-        .and_then(|home| path.strip_prefix(home).ok())
-    {
+fn display_cwd(path: &Path, home: Option<&Path>) -> String {
+    let text = match home.and_then(|home| path.strip_prefix(home).ok()) {
         Some(relative) if relative.as_os_str().is_empty() => "~".to_owned(),
         Some(relative) => format!("~/{}", relative.display()),
         None => path.display().to_string(),
@@ -708,29 +793,23 @@ fn resume_command(session: &Session) -> io::Result<String> {
     Ok(match session.source {
         Source::Claude => format!("cd -- {cwd} && claude --resume {id}"),
         Source::Codex => format!("codex resume {id} -C {cwd}"),
-        Source::Copilot => ["cd -- ", &cwd, " && copilot --resume=", &id].concat(),
+        Source::Copilot => format!("cd -- {cwd} && copilot --resume={id}"),
         Source::OpenCode => {
             let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
             let database = opencode::database_path(&home)?;
-            [
-                "cd -- ",
-                &cwd,
-                " && OPENCODE_DB=",
-                &shell_quote(&database.to_string_lossy()),
-                " opencode --standalone --session ",
-                &id,
-            ]
-            .concat()
+            format!(
+                "cd -- {cwd} && OPENCODE_DB={} opencode --standalone --session {id}",
+                shell_quote(&database.to_string_lossy()),
+            )
         }
-        Source::Cursor => ["open ", &shell_quote(&cursor_url(session))].concat(),
+        Source::Cursor => format!("open {}", shell_quote(&cursor_url(session))),
         Source::VsCode if vscode_open::command(session, true).is_ok() => {
             let executable = std::env::current_exe().unwrap_or_else(|_| "session-finder".into());
-            [
-                &shell_quote(&executable.to_string_lossy()),
-                " --open ",
-                &shell_quote(&picker::identity(session)),
-            ]
-            .concat()
+            format!(
+                "{} --open {}",
+                shell_quote(&executable.to_string_lossy()),
+                shell_quote(&picker::identity(session)),
+            )
         }
         Source::VsCode
             if session.cwd.as_os_str().is_empty()
@@ -751,7 +830,7 @@ fn resume_command(session: &Session) -> io::Result<String> {
             let target = context
                 .and_then(|context| context.target.as_deref())
                 .unwrap_or(&session.cwd);
-            [editor, " ", &shell_quote(&target.to_string_lossy())].concat()
+            format!("{editor} {}", shell_quote(&target.to_string_lossy()))
         }
     })
 }
@@ -783,6 +862,22 @@ fn warn_if_missing(session: &Session) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn is_uuid_accepts_only_canonical_hyphenated_uuids() {
+        assert!(is_uuid("123e4567-e89b-12d3-a456-426614174000"));
+        assert!(is_uuid("123E4567-E89B-12D3-A456-426614174000"));
+        for invalid in [
+            "",
+            "123e4567e89b12d3a456426614174000",
+            "{123e4567-e89b-12d3-a456-426614174000}",
+            "urn:uuid:123e4567-e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-42661417400",
+            "123e4567-e89b-12d3-a456-42661417400g",
+        ] {
+            assert!(!is_uuid(invalid), "{invalid}");
+        }
+    }
 
     #[test]
     fn migrated_vscode_copies_keep_the_known_workspace_in_either_order() {
@@ -930,8 +1025,8 @@ mod tests {
     fn cache_writes_round_trip_and_replace_with_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root =
-            std::env::temp_dir().join(format!("session-cache-roundtrip-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("private");
         let path = root.join("index.json");
         let mut cache = Cache {
             version: CACHE_VERSION,
@@ -978,16 +1073,14 @@ mod tests {
         write_cache(&path, &cache).unwrap();
         assert!(read_cache(&path).entries.is_empty());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn rejects_old_cache_after_parser_policy_changes() {
-        let path =
-            std::env::temp_dir().join(format!("session-cache-version-{}.json", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
         fs::write(&path, r#"{"version":4,"entries":{}}"#).unwrap();
         assert_eq!(read_cache(&path).version, 0);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]

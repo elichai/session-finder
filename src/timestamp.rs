@@ -1,75 +1,78 @@
-// Parse calendar timestamps directly from ASCII, truncating fractional seconds.
+//! RFC 3339 timestamp parsing into Unix epoch seconds.
+
+use jiff::fmt::temporal::Pieces;
+
+/// Parse an RFC 3339 timestamp string into Unix seconds, truncating fractional seconds.
 pub(crate) fn parse(value: &str) -> Option<i64> {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20
-        || bytes[4] != b'-'
-        || bytes[7] != b'-'
-        || !matches!(bytes[10], b'T' | b't')
-        || bytes[13] != b':'
-        || bytes[16] != b':'
+    // Session logs use ISO 8601 / RFC 3339 'T'/'t' separators, not spaces.
+    if value
+        .as_bytes()
+        .get(10)
+        .is_none_or(|b| !matches!(b, b'T' | b't'))
     {
         return None;
     }
-    let year = number(&bytes[..4])?;
-    let month = number(&bytes[5..7])?;
-    let day = number(&bytes[8..10])?;
-    let hour = number(&bytes[11..13])?;
-    let minute = number(&bytes[14..16])?;
-    let second = number(&bytes[17..19])?;
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let month_days = match month {
-        2 if leap => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => return None,
-    };
-    if !(1..=month_days).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    let pieces = Pieces::parse(value).ok()?;
+    let time = pieces.time()?;
+    let offset = pieces.to_numeric_offset()?;
+    // RFC 3339 offsets are bounded to ±23:59 (jiff's Temporal parser allows up to ±25:59:59).
+    if offset.seconds().abs() >= 86_400 || pieces.time_zone_annotation().is_some() {
         return None;
     }
+    offset
+        .to_timestamp(pieces.date().to_datetime(time))
+        .ok()
+        .map(jiff::Timestamp::as_second)
+}
 
-    let mut zone = &bytes[19..];
-    if zone[0] == b'.' {
-        let digits = zone[1..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_offsets_fractions_and_calendar_boundaries() {
+        for (value, expected) in [
+            ("1970-01-01T00:00:00Z", 0),
+            ("2025-01-01t00:00:00Z", 1_735_689_600),
+            ("2025-01-01T00:00:00z", 1_735_689_600),
+            ("2025-01-01t00:00:00.123z", 1_735_689_600),
+            ("1969-12-31T23:59:59Z", -1),
+            ("1970-01-01T01:30:00.123456+01:30", 0),
+            ("1969-12-31T22:30:00-01:30", 0),
+            ("2000-02-29T00:00:00Z", 951_782_400),
+            ("1900-03-01T00:00:00Z", -2_203_891_200),
+            // POSIX/jiff clamps leap second :60 to :59.
+            ("2016-12-31T23:59:60Z", 1_483_228_799),
+        ] {
+            assert_eq!(parse(value), Some(expected), "{value}");
         }
-        zone = &zone[1 + digits..];
     }
-    let offset = match zone {
-        b"Z" | b"z" => 0,
-        zone if zone.len() == 6 && matches!(zone[0], b'+' | b'-') && zone[3] == b':' => {
-            let hours = number(&zone[1..3])?;
-            let minutes = number(&zone[4..6])?;
-            if hours > 23 || minutes > 59 {
-                return None;
-            }
-            let seconds = hours * 3600 + minutes * 60;
-            if zone[0] == b'-' {
-                -seconds
-            } else {
-                seconds
-            }
+
+    #[test]
+    fn rejects_malformed_timestamps() {
+        for value in [
+            "2025-02-29T00:00:00Z",
+            "1900-02-29T00:00:00Z",
+            "2025-04-31T00:00:00Z",
+            "2025-01-01T24:00:00Z",
+            "2025-01-01T00:60:00Z",
+            "2025-01-01T00:00:61Z",
+            "2025-01-01T-1:00:00Z",
+            "2025-01-01X00:00:00Z",
+            "2025-01-01 00:00:00Z",
+            "2025-01-01T00-00:00Z",
+            "2025-01-01T00:00:00.Z",
+            "2025-01-01T00:00:00+24:00",
+            "2025-01-01T00:00:00+00:60",
+            "2025-01-01T00:00:00+01-30",
+            "2025-01-01T00:00:00+01:30junk",
+            "2025-01-01T00:00:00Zjunk",
+            "2025-01-01T00:00:00",
+            "2025-01-01T00:00:00.123",
+            "2025-01-01T00:00:00é",
+            "1735787045",
+        ] {
+            assert_eq!(parse(value), None, "{value}");
         }
-        _ => return None,
-    };
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
-}
-
-// All fields have at most four digits, so the arithmetic fits in i64.
-fn number(bytes: &[u8]) -> Option<i64> {
-    bytes.iter().try_fold(0, |value, &byte| {
-        byte.is_ascii_digit()
-            .then(|| value * 10 + i64::from(byte - b'0'))
-    })
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let month = month + if month > 2 { -3 } else { 9 };
-    let day_of_year = (153 * month + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
+    }
 }

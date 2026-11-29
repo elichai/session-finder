@@ -1,13 +1,15 @@
-use crate::{codex::is_uuid, push_url_encoded, vscode, vscode_remote, Session, Source};
+//! Opens saved VS Code native chats (local and Remote-SSH) in their recorded workspace.
+
+use crate::{
+    is_uuid, percent_encode_component, percent_encode_path, vscode, vscode_remote, Session, Source,
+};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use std::{
-    fs::{self, OpenOptions},
     io::{self, Read, Seek, SeekFrom},
-    os::unix::fs::OpenOptionsExt,
     path::Path,
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 struct Target<'a> {
@@ -83,24 +85,20 @@ impl<'a> Target<'a> {
     }
 
     fn url(&self, new_window: bool) -> String {
-        let mut url = match self.editor {
-            vscode::Editor::Code => "vscode://file",
-            vscode::Editor::Insiders => "vscode-insiders://file",
-        }
-        .to_owned();
-        for (index, component) in self.workspace.to_str().unwrap().split('/').enumerate() {
-            if index > 0 {
-                url.push('/');
-            }
-            push_url_encoded(&mut url, component.as_bytes());
-        }
-        url.push_str(if new_window {
-            "?windowId=_blank&session="
+        let scheme = match self.editor {
+            vscode::Editor::Code => "vscode",
+            vscode::Editor::Insiders => "vscode-insiders",
+        };
+        let query = if new_window {
+            "windowId=_blank&session="
         } else {
-            "?session="
-        });
-        push_url_encoded(&mut url, chat_resource(&self.session.id).as_bytes());
-        url
+            "session="
+        };
+        format!(
+            "{scheme}://file{}?{query}{}",
+            percent_encode_path(self.workspace.to_str().unwrap().as_bytes()),
+            percent_encode_component(chat_resource(&self.session.id).as_bytes()),
+        )
     }
 
     fn command(&self, new_window: bool) -> Command {
@@ -125,7 +123,7 @@ impl<'a> Target<'a> {
         if ![".jsonl", ".json"].iter().any(|suffix| {
             self.storage
                 .join("chatSessions")
-                .join([self.session.id.as_str(), suffix].concat())
+                .join(format!("{}{suffix}", self.session.id))
                 .is_file()
         }) {
             return Err(io::Error::new(
@@ -150,18 +148,9 @@ impl<'a> Target<'a> {
     }
 }
 
-/// `vscode-chat-session://local/<base64url id>`; callers pass a validated UUID.
+/// `vscode-chat-session://local/<base64url id>`.
 pub(crate) fn chat_resource(id: &str) -> String {
-    let mut resource = String::from("vscode-chat-session://local/");
-    const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    // UUID text is 36 ASCII bytes, so base64 has no partial block or padding.
-    for block in id.as_bytes().as_chunks::<3>().0 {
-        let value = u32::from(block[0]) << 16 | u32::from(block[1]) << 8 | u32::from(block[2]);
-        for shift in [18, 12, 6, 0] {
-            resource.push(char::from(BASE64[((value >> shift) & 63) as usize]));
-        }
-    }
-    resource
+    format!("vscode-chat-session://local/{}", URL_SAFE_NO_PAD.encode(id))
 }
 
 /// Remote-SSH terminals set `$BROWSER` to a helper that opens URLs on the client machine.
@@ -219,30 +208,8 @@ pub fn open(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run(mut command: Command, deadline: Instant) -> io::Result<Vec<u8>> {
-    static NEXT_CAPTURE: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(
-        [
-            "session-finder-code-",
-            &std::process::id().to_string(),
-            "-",
-            &SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(io::Error::other)?
-                .as_nanos()
-                .to_string(),
-            "-",
-            &NEXT_CAPTURE.fetch_add(1, Ordering::Relaxed).to_string(),
-        ]
-        .concat(),
-    );
-    let mut capture = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)?;
-    fs::remove_file(path)?;
-    // A regular file avoids pipe backpressure and EOF waits on inherited stdout.
+    // An unlinked regular file avoids pipe backpressure and EOF waits on inherited stdout.
+    let mut capture = tempfile::tempfile()?;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(capture.try_clone()?)
@@ -252,9 +219,9 @@ fn run(mut command: Command, deadline: Instant) -> io::Result<Vec<u8>> {
         match child.try_wait() {
             Ok(Some(status)) => {
                 if !status.success() {
-                    return Err(io::Error::other(
-                        ["VS Code command failed: ", &status.to_string()].concat(),
-                    ));
+                    return Err(io::Error::other(format!(
+                        "VS Code command failed: {status}"
+                    )));
                 }
                 capture.seek(SeekFrom::Start(0))?;
                 let mut output = Vec::new();
@@ -278,42 +245,31 @@ mod tests {
     use super::*;
     use std::fs;
 
-    fn script(name: &str, contents: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(
-            [
-                "session-finder-open-",
-                &std::process::id().to_string(),
-                "-",
-                name,
-            ]
-            .concat(),
-        );
-        fs::write(&path, contents).unwrap();
-        path
-    }
-
     #[test]
     fn reads_output_larger_than_a_pipe_buffer() {
-        let path = script(
-            "large",
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large");
+        fs::write(
+            &path,
             "/bin/dd if=/dev/zero bs=1024 count=512 2>/dev/null\n",
-        );
+        )
+        .unwrap();
         let mut command = Command::new("/bin/sh");
         command.arg(&path);
         let output = run(command, Instant::now() + Duration::from_secs(2)).unwrap();
         assert_eq!(output.len(), 512 * 1024);
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn does_not_wait_for_descendants_to_close_stdout() {
-        let path = script("descendant", "/bin/sleep 2 &\nprintf 'ready'\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("descendant");
+        fs::write(&path, "/bin/sleep 2 &\nprintf 'ready'\n").unwrap();
         let mut command = Command::new("/bin/sh");
         command.arg(&path);
         let start = Instant::now();
         let output = run(command, start + Duration::from_millis(200)).unwrap();
         assert_eq!(output, b"ready");
         assert!(start.elapsed() < Duration::from_millis(800));
-        fs::remove_file(path).unwrap();
     }
 }

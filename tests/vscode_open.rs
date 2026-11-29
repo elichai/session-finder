@@ -10,21 +10,16 @@ const TOKEN: &str = "MTExMTExMTEtMjIyMi00MzMzLTg0NDQtNTU1NTU1NTU1NTU1";
 const STORE: &str = ".config/Code/User/workspaceStorage/hash";
 
 struct Fixture {
+    _dir: tempfile::TempDir,
     root: PathBuf,
     storage: PathBuf,
     custom: bool,
 }
 
 impl Fixture {
-    fn new(label: &str, store: &str, custom: bool) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "session-vscode-open-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn new(_label: &str, store: &str, custom: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let storage = root.join(store);
         fs::create_dir_all(&storage).unwrap();
         fs::create_dir_all(root.join("bin")).unwrap();
@@ -54,6 +49,7 @@ exit 9
             fs::set_permissions(file, fs::Permissions::from_mode(0o755)).unwrap();
         }
         Self {
+            _dir: dir,
             root,
             storage,
             custom,

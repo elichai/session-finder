@@ -1,6 +1,7 @@
-use crate::codex::is_uuid;
-use crate::{BorrowedStr, Session, Source};
-use rusqlite::{Connection, OpenFlags, OptionalExtension};
+//! Read-only SQLite scanner for Cursor desktop chat history (`state.vscdb`).
+
+use crate::{is_uuid, open_readonly_snapshot, BorrowedStr, Session, Source};
+use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::io;
@@ -114,19 +115,10 @@ fn absolute_path(path: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-// Read a consistent snapshot, including live WAL changes, without modifying Cursor history.
 pub fn scan(database: &Path) -> io::Result<Vec<Session>> {
-    if !database.try_exists()? {
+    let Some(connection) = open_readonly_snapshot(database)? else {
         return Ok(Vec::new());
-    }
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(io::Error::other)?;
-    connection
-        .busy_timeout(std::time::Duration::from_millis(200))
-        .map_err(io::Error::other)?;
-    connection
-        .execute_batch("BEGIN")
-        .map_err(io::Error::other)?;
+    };
     scan_connection(&connection).map_err(io::Error::other)
 }
 
@@ -152,15 +144,14 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
         if !is_uuid(&id) {
             return Ok(None);
         }
-        let data = row.get_ref(1)?;
-        let Ok(bytes) = data.as_bytes() else {
+        let Ok(bytes) = row.get_ref(1)?.as_bytes() else {
             return Ok(None);
         };
         let Ok(composer) = serde_json::from_slice::<Composer<'_>>(bytes) else {
             return Ok(None);
         };
-        let header_data = row.get_ref(2)?;
-        let header = header_data
+        let header = row
+            .get_ref(2)?
             .as_bytes_or_null()?
             .and_then(|bytes| serde_json::from_slice::<Composer<'_>>(bytes).ok());
         if composer.internal() || header.as_ref().is_some_and(Composer::internal) {
@@ -205,20 +196,16 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
                     continue;
                 }
                 if let Some(text) = bubble.text {
-                    append_text(&mut session, &text, bubble.kind == Some(2));
+                    session.push_message(&text, bubble.kind == Some(2));
                 } else if let Some(bubble_id) = bubble.bubble_id {
-                    let key = ["bubbleId:", &session.id, ":", &bubble_id].concat();
+                    let key = format!("bubbleId:{}:{bubble_id}", session.id);
                     bubbles
                         .query_row([key], |row| {
                             if let Some(bytes) = row.get_ref(0)?.as_bytes_or_null()? {
                                 if let Ok(bubble) = serde_json::from_slice::<Bubble<'_>>(bytes) {
                                     if matches!(bubble.kind, Some(1 | 2)) {
                                         if let Some(text) = bubble.text {
-                                            append_text(
-                                                &mut session,
-                                                &text,
-                                                bubble.kind == Some(2),
-                                            );
+                                            session.push_message(&text, bubble.kind == Some(2));
                                         }
                                     }
                                 }
@@ -237,30 +224,11 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
             .and_then(|header| header.name.as_deref())
             .or(composer.name.as_deref())
         {
-            session.search_text.push('\n');
-            session.search_text.push_str(name);
+            session.push_search_text(name);
         }
         Ok(Some(session))
     })?;
     rows.filter_map(Result::transpose).collect()
-}
-
-fn append_text(session: &mut Session, text: &str, assistant: bool) {
-    if text.trim().is_empty() {
-        return;
-    }
-    if session.preview.is_empty() && !assistant {
-        session.preview = text.chars().take(240).collect();
-    }
-    let target = if assistant {
-        &mut session.assistant_text
-    } else {
-        &mut session.search_text
-    };
-    if !target.is_empty() {
-        target.push('\n');
-    }
-    target.push_str(text);
 }
 
 #[cfg(test)]
@@ -325,10 +293,7 @@ mod tests {
         assert_eq!(found[0].updated, 9);
         assert!(found[0].archived);
         assert_eq!(found[0].preview, "first phrase");
-        assert_eq!(
-            serde_json::to_value(&found[0]).unwrap()["assistant_text"],
-            "do not index assistant"
-        );
+        assert_eq!(found[0].assistant_text, "do not index assistant");
         assert_eq!(
             found[0].search_text,
             "first phrase\nescaped \" quote and β\nuseful title"
@@ -393,10 +358,7 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].cwd, PathBuf::from("/legacy"));
         assert_eq!(found[0].search_text, "legacy user");
-        assert_eq!(
-            serde_json::to_value(&found[0]).unwrap()["assistant_text"],
-            "assistant"
-        );
+        assert_eq!(found[0].assistant_text, "assistant");
         assert_eq!(found[0].updated, 12);
         connection
             .execute(
@@ -409,16 +371,8 @@ mod tests {
 
     #[test]
     fn readonly_scan_sees_committed_wal_changes_and_missing_database_is_empty() {
-        let root = std::env::temp_dir().join(format!(
-            "cursor-scan-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let database = root.join("state.vscdb");
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("state.vscdb");
         assert!(scan(&database).unwrap().is_empty());
         assert!(!database.exists());
         let writer = Connection::open(&database).unwrap();
@@ -439,7 +393,5 @@ mod tests {
             r#"{"workspaceIdentifier":{"uri":{"fsPath":"/work"}},"conversation":[{"type":1,"text":"changed"}]}"#
         ]).unwrap();
         assert_eq!(scan(&database).unwrap()[0].search_text, "changed");
-        drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
     }
 }

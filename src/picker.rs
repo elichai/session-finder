@@ -1,9 +1,13 @@
+//! Interactive `fzf` picker launcher, row formatter, and match-highlighting preview.
+
 use crate::{
-    age, clean, display_cwd, display_source, shell_quote, source_name, SelectionAction, Session,
+    age, clean, display_cwd, display_source, is_uuid, now_secs, shell_quote, source_name,
+    SelectionAction, Session,
 };
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const HEADER: &str = "Enter: copy • Ctrl-O: open • Esc/Ctrl-C: close • *: archived\n\
@@ -31,14 +35,16 @@ pub fn identity(session: &Session) -> String {
 }
 
 pub fn write_rows(sessions: &[Session], output: &mut impl Write) -> io::Result<()> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let now = now_secs();
     for session in sessions {
         writeln!(
             output,
             "{}\t{:>8}  {:<9}  {:<28}\t{:<60}\t{}\t{}\t{}\t{}\t{}",
             identity(session),
-            age(session.updated),
+            age(session.updated, now),
             display_source(session),
-            display_cwd(&session.cwd),
+            display_cwd(&session.cwd, home.as_deref()),
             clean(&session.preview, 60),
             clean(&session.search_text, usize::MAX),
             clean(&session.cwd.to_string_lossy(), usize::MAX),
@@ -126,15 +132,14 @@ fn selection(status: ExitStatus, output: &[u8]) -> io::Result<Option<(String, Se
     let key = lines
         .next()
         .ok_or_else(|| io::Error::other("fzf returned no selection"))?;
-    let valid = key.split_once(':').is_some_and(|(source, id)| {
-        if source == "Copilot" {
-            !id.is_empty() && !id.chars().any(char::is_control)
-        } else if source == "OpenCode" {
-            crate::opencode::is_session_id(id)
-        } else {
-            matches!(source, "Claude" | "Codex" | "Cursor" | "VSCode") && crate::codex::is_uuid(id)
-        }
-    });
+    let valid = key
+        .split_once(':')
+        .is_some_and(|(source, id)| match source {
+            "Copilot" => !id.is_empty() && !id.chars().any(char::is_control),
+            "OpenCode" => crate::opencode::is_session_id(id),
+            "Claude" | "Codex" | "Cursor" | "VSCode" => is_uuid(id),
+            _ => false,
+        });
     if !valid || lines.next().is_some() {
         return Err(io::Error::other("fzf returned an invalid selection"));
     }
@@ -154,7 +159,7 @@ fn match_positions(text: &str, query: &str, fuzzy: bool) -> Option<Vec<usize>> {
         }
     };
     if fuzzy {
-        // shortcut: highlight a valid subsequence; use fzf's scoring offsets if it exposes them.
+        // Highlight a valid subsequence; fzf does not expose its scoring offsets to previews.
         let mut text = text.chars().map(fold).enumerate();
         return query
             .chars()
@@ -186,8 +191,12 @@ fn match_positions(text: &str, query: &str, fuzzy: bool) -> Option<Vec<usize>> {
 }
 
 fn excerpt(text: &str, positions: impl DoubleEndedIterator<Item = usize> + Clone) -> String {
-    let start = positions.clone().next().unwrap().saturating_sub(60);
-    let end = (positions.clone().next_back().unwrap() + 80).min(start + 400);
+    let Some(first) = positions.clone().next() else {
+        return String::new();
+    };
+    let last = positions.clone().next_back().unwrap_or(first);
+    let start = first.saturating_sub(60);
+    let end = (last + 80).min(start + 400);
     let mut positions = positions.peekable();
     let mut chars = text.chars().enumerate();
     let mut result = String::with_capacity(text.len().min(400));
@@ -226,24 +235,23 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
     let fields = values.map(Option::unwrap);
     let mut output = format!("PWD: {}\nID: {}\n\n", fields[4], fields[5]);
     if let Some(metadata) = metadata.as_ref().filter(|text| !text.is_empty()) {
-        output.push_str(metadata);
-        output.push('\n');
+        let _ = writeln!(output, "{metadata}");
     }
     if fields[0].starts_with("Copilot:") {
-        output.push_str("Copilot CLI: Enter copies a terminal resume command; desktop opening is unavailable.\n");
-    }
-    if fields[0].starts_with("OpenCode:") {
+        output.push_str(
+            "Copilot CLI: Enter copies a terminal resume command; desktop opening is unavailable.\n",
+        );
+    } else if fields[0].starts_with("OpenCode:") {
         output.push_str(
             "OpenCode: Ctrl-O opens the native desktop session (requires --install-opencode-helper). Enter copies a terminal resume command.\n",
         );
-    }
-    if fields[0].starts_with("VSCode:") {
+    } else if fields[0].starts_with("VSCode:") {
         output.push_str(
             "Ctrl-O restores a saved native chat in its workspace. Enter copies the resume command; recovery-only chats use a workspace command.\n",
         );
     }
     if query.is_empty() {
-        output.push_str(&format!("Opening user message: {}\n", fields[2]));
+        let _ = writeln!(output, "Opening user message: {}", fields[2]);
         return Ok(output);
     }
     for (label, text) in [("User", &fields[3]), ("Assistant", &fields[6])]
@@ -251,10 +259,11 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
         .take(if assistant { 2 } else { 1 })
     {
         if let Some(positions) = match_positions(text, query, fuzzy) {
-            output.push_str(&format!(
-                "Matching {label}:\n{}\n",
+            let _ = writeln!(
+                output,
+                "Matching {label}:\n{}",
                 excerpt(text, positions.iter().copied())
-            ));
+            );
             return Ok(output);
         }
     }
@@ -271,7 +280,7 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
         query,
         fuzzy,
     ) else {
-        output.push_str(&format!("Opening user message: {}\n", fields[2]));
+        let _ = writeln!(output, "Opening user message: {}", fields[2]);
         return Ok(output);
     };
     let mut offset = 0;
@@ -295,16 +304,17 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
         let end = positions.partition_point(|&position| position < offset + len);
         let local = &positions[start..end];
         if !local.is_empty() {
-            output.push_str(&format!(
-                "Matching {label}:\n{}\n",
+            let _ = writeln!(
+                output,
+                "Matching {label}:\n{}",
                 excerpt(text, local.iter().map(|position| position - offset))
-            ));
+            );
             message_match |= matches!(*label, "User" | "Assistant" | "Opening user message");
         }
         offset += len + 1;
     }
     if !message_match {
-        output.push_str(&format!("Opening user message: {}\n", fields[2]));
+        let _ = writeln!(output, "Opening user message: {}", fields[2]);
     }
     Ok(output)
 }
@@ -443,6 +453,7 @@ mod tests {
 
     #[test]
     fn excerpts_preserve_unicode_highlights_at_the_end_and_limit_long_spans() {
+        assert_eq!(excerpt("anything", std::iter::empty()), "");
         assert_eq!(
             excerpt("αβγδ", [1, 3].into_iter()),
             "α\x1b[1;33mβ\x1b[0mγ\x1b[1;33mδ\x1b[0m"

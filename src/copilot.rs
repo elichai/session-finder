@@ -1,11 +1,15 @@
-use crate::{json_lines::JsonLines, session_files::SessionFiles, BorrowedStr, Session, Source};
+//! Reader for GitHub Copilot CLI and VS Code Copilot Chat `events.jsonl` logs.
+
+use crate::{
+    file_modified_secs, json_lines::JsonLines, session_files::SessionFiles, BorrowedStr, Session,
+    Source,
+};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::{
     fs,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 #[derive(Deserialize)]
@@ -63,11 +67,7 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     if id.is_empty() || id.chars().any(char::is_control) {
         return Ok(None);
     }
-    let modified = fs::metadata(path)?
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs() as i64;
+    let modified = file_modified_secs(path)?;
     parse_reader(id, BufReader::new(fs::File::open(path)?), modified)
 }
 
@@ -77,7 +77,7 @@ fn parse_reader(id: &str, reader: impl BufRead, modified: i64) -> io::Result<Opt
 }
 
 /// Parses the Copilot agent event log shared by Copilot CLI and VS Code Copilot Chat.
-/// The returned session may have an empty cwd when the log never records one.
+/// The returned session may have an empty `cwd` when the log never records one.
 pub(crate) fn parse_events(
     source: Source,
     id: &str,
@@ -105,12 +105,12 @@ pub(crate) fn parse_events(
         if event.agent_id.is_some() {
             continue;
         }
-        if let Some(timestamp) = event
+        if let Some(ts) = event
             .timestamp
-            .and_then(|raw| serde_json::from_str::<BorrowedStr<'_>>(raw.get()).ok())
+            .and_then(BorrowedStr::from_raw)
             .and_then(|text| crate::timestamp::parse(&text))
         {
-            updated = Some(updated.map_or(timestamp, |last: i64| last.max(timestamp)));
+            updated = Some(updated.map_or(ts, |last: i64| last.max(ts)));
         }
         match &*event.kind {
             "session.start" | "session.resume" => {
@@ -143,10 +143,7 @@ pub(crate) fn parse_events(
                 let Ok(message) = serde_json::from_str::<Message<'_>>(event.data.get()) else {
                     continue;
                 };
-                if message.parent_tool_call_id.is_some()
-                    || message.autopilot
-                    || message.content.trim().is_empty()
-                {
+                if message.parent_tool_call_id.is_some() || message.autopilot {
                     continue;
                 }
                 let assistant = &*event.kind == "assistant.message";
@@ -158,18 +155,7 @@ pub(crate) fn parse_events(
                 {
                     continue;
                 }
-                if !assistant && session.preview.is_empty() {
-                    session.preview = message.content.chars().take(240).collect();
-                }
-                let target = if assistant {
-                    &mut session.assistant_text
-                } else {
-                    &mut session.search_text
-                };
-                if !target.is_empty() {
-                    target.push('\n');
-                }
-                target.push_str(&message.content);
+                session.push_message(&message.content, assistant);
             }
             _ => (),
         }

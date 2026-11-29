@@ -3,7 +3,8 @@ use std::process::Command;
 
 #[test]
 fn preview_uses_the_query_and_only_includes_assistant_when_enabled() {
-    let path = std::env::temp_dir().join(format!("session-preview-{}.txt", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("preview.txt");
     fs::write(&path, "Claude:123e4567-e89b-12d3-a456-426614174000\tnow Claude /work\topening\topening then a timing attack discussion\t/work\t123e4567-e89b-12d3-a456-426614174000\tsecret assistant answer\n").unwrap();
     let preview = |query: &str, fields: &str, fuzzy: bool| {
         let output = Command::new(env!("CARGO_BIN_EXE_session-finder"))
@@ -43,13 +44,12 @@ fn preview_uses_the_query_and_only_includes_assistant_when_enabled() {
     assert!(!output.contains("secret assistant answer"));
     assert!(!preview("secret", "2..6,8", false).contains("secret assistant answer"));
     assert!(preview("secret", "2..8", false).contains("Matching Assistant:"));
-    fs::remove_file(path).unwrap();
 }
 
 #[test]
 fn refresh_rows_discover_changed_new_and_deleted_sessions() {
-    let root = std::env::temp_dir().join(format!("session-refresh-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     let file = root.join("123e4567-e89b-12d3-a456-426614174000.jsonl");
     let write = |text: &str| {
         fs::write(
@@ -65,7 +65,7 @@ fn refresh_rows_discover_changed_new_and_deleted_sessions() {
     let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_session-finder"))
             .args(args)
-            .env("SESSION_FINDER_CLAUDE_ROOT", &root)
+            .env("SESSION_FINDER_CLAUDE_ROOT", root)
             .env("SESSION_FINDER_CODEX_ROOT", root.join("missing"))
             .env("SESSION_FINDER_CODEX_ARCHIVE_ROOT", root.join("missing"))
             .env("SESSION_FINDER_COPILOT_ROOT", root.join("missing"))
@@ -101,5 +101,4 @@ fn refresh_rows_discover_changed_new_and_deleted_sessions() {
     assert_eq!(before.split('\t').next(), after.split('\t').next());
     fs::remove_file(&file).unwrap();
     assert!(rows().is_empty());
-    fs::remove_dir_all(root).unwrap();
 }

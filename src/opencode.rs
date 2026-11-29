@@ -1,5 +1,7 @@
-use crate::{BorrowedStr, Session, Source};
-use rusqlite::{Connection, OpenFlags, Statement};
+//! Read-only SQLite scanner for OpenCode v1 and v2 session databases.
+
+use crate::{open_readonly_snapshot, BorrowedStr, Session, Source};
+use rusqlite::{Connection, Statement};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::HashSet;
@@ -50,19 +52,13 @@ pub(crate) fn is_session_id(id: &str) -> bool {
     })
 }
 
-// A transaction keeps messages and metadata in one read-only snapshot, including live WAL rows.
 pub fn scan(database: &Path) -> io::Result<Vec<Session>> {
-    if database == Path::new(":memory:") || !database.try_exists()? {
+    if database == Path::new(":memory:") {
         return Ok(Vec::new());
     }
-    let connection = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(io::Error::other)?;
-    connection
-        .busy_timeout(std::time::Duration::from_millis(200))
-        .map_err(io::Error::other)?;
-    connection
-        .execute_batch("BEGIN")
-        .map_err(io::Error::other)?;
+    let Some(connection) = open_readonly_snapshot(database)? else {
+        return Ok(Vec::new());
+    };
     scan_connection(&connection)
 }
 
@@ -143,20 +139,16 @@ fn scan_schema(
         [table],
         |row| row.get(0),
     )?;
+    let revert_col = if has_revert {
+        "CAST(revert AS BLOB)"
+    } else {
+        "NULL"
+    };
     // Table names come only from the fixed schema choices above.
-    let sql = [
-        "SELECT id,directory,time_updated,time_archived,title,",
-        if has_revert {
-            "CAST(revert AS BLOB)"
-        } else {
-            "NULL"
-        },
-        " FROM ",
-        table,
-        " WHERE parent_id IS NULL",
-        " ORDER BY id",
-    ]
-    .concat();
+    let sql = format!(
+        "SELECT id,directory,time_updated,time_archived,title,{revert_col} \
+         FROM {table} WHERE parent_id IS NULL ORDER BY id"
+    );
     let mut roots = connection.prepare(&sql)?;
     let mut messages = connection.prepare(if v2 {
         "SELECT id,type,CAST(data AS BLOB) FROM session_message
@@ -192,7 +184,7 @@ fn scan_schema(
         }
         let revert_data = row.get_ref(5)?;
         let revert = if let Some(data) = revert_data.as_bytes_or_null()? {
-            // shortcut: omit legacy or malformed staged reverts until their partial-part semantics are supported.
+            // Omit legacy or malformed staged reverts until their partial-part semantics are supported.
             let Ok(revert) = serde_json::from_slice::<Revert<'_>>(data) else {
                 return Ok(None);
             };
@@ -225,7 +217,7 @@ fn scan_schema(
             return Ok(None);
         }
         if let Some(title) = row.get::<_, Option<String>>(4)? {
-            append(&mut session.search_text, &title);
+            session.push_search_text(&title);
         }
         Ok(Some(session))
     })?;
@@ -241,8 +233,9 @@ fn read_messages(
 ) -> rusqlite::Result<()> {
     let mut rows = messages.query((&session.id, revert))?;
     while let Some(row) = rows.next()? {
-        let data = row.get_ref(2)?;
-        let Ok(bytes) = data.as_bytes() else { continue };
+        let Ok(bytes) = row.get_ref(2)?.as_bytes() else {
+            continue;
+        };
         let Ok(message) = serde_json::from_slice::<Message<'_>>(bytes) else {
             continue;
         };
@@ -284,7 +277,7 @@ fn read_messages(
                     }
                 }
             } else if let Some(text) = message.text {
-                append_message(session, &text, false);
+                session.push_message(&text, false);
             }
         }
     }
@@ -294,33 +287,9 @@ fn read_messages(
 fn append_part(session: &mut Session, data: &[u8], assistant: bool) {
     if let Ok(part) = serde_json::from_slice::<TextPart<'_>>(data) {
         if &*part.kind == "text" && !part.synthetic && !part.ignored {
-            append_message(session, &part.text, assistant);
+            session.push_message(&part.text, assistant);
         }
     }
-}
-
-fn append_message(session: &mut Session, text: &str, assistant: bool) {
-    if !assistant && session.preview.is_empty() && !text.trim().is_empty() {
-        session.preview = text.chars().take(240).collect();
-    }
-    append(
-        if assistant {
-            &mut session.assistant_text
-        } else {
-            &mut session.search_text
-        },
-        text,
-    );
-}
-
-fn append(target: &mut String, text: &str) {
-    if text.trim().is_empty() {
-        return;
-    }
-    if !target.is_empty() {
-        target.push('\n');
-    }
-    target.push_str(text);
 }
 
 #[cfg(test)]
@@ -643,16 +612,8 @@ mod tests {
 
     #[test]
     fn readonly_scan_sees_wal_edits_and_deletion_without_creating_missing_database() {
-        let root = std::env::temp_dir().join(format!(
-            "opencode-scan-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let database = root.join("opencode.db");
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("opencode.db");
         assert!(scan(&database).unwrap().is_empty());
         assert!(!database.exists());
         assert!(scan(Path::new(":memory:")).unwrap().is_empty());
@@ -681,8 +642,6 @@ mod tests {
         assert_eq!(scan(&database).unwrap()[0].search_text, "changed prompt");
         writer.execute("DELETE FROM session_v2", []).unwrap();
         assert!(scan(&database).unwrap().is_empty());
-        drop(writer);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
