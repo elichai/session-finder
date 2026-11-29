@@ -1,9 +1,13 @@
-use std::fs::{self, ReadDir};
-use std::path::{Path, PathBuf};
+//! FD-bounded, symlink-safe recursive directory walker for session files.
 
+use std::path::{Path, PathBuf};
+use walkdir::{IntoIter, WalkDir};
+
+/// Walks one or more root directories holding at most one open directory handle at a time,
+/// skipping symlinks and yielding regular files accepted by `accepts`.
 pub(crate) struct SessionFiles {
-    directories: Vec<PathBuf>,
-    current: Option<ReadDir>,
+    roots: std::vec::IntoIter<PathBuf>,
+    current: Option<IntoIter>,
     accepts: fn(&Path) -> bool,
 }
 
@@ -17,10 +21,11 @@ impl SessionFiles {
         accepts: fn(&Path) -> bool,
     ) -> Self {
         Self {
-            directories: roots
+            roots: roots
                 .into_iter()
                 .map(|root| root.as_ref().to_path_buf())
-                .collect(),
+                .collect::<Vec<_>>()
+                .into_iter(),
             current: None,
             accepts,
         }
@@ -32,25 +37,18 @@ impl Iterator for SessionFiles {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let Some(directory) = self.current.as_mut() else {
-                self.current = fs::read_dir(self.directories.pop()?).ok();
+            let Some(walk) = self.current.as_mut() else {
+                let root = self.roots.next()?;
+                self.current = Some(WalkDir::new(root).max_open(1).into_iter());
                 continue;
             };
-            let Some(entry) = directory.next() else {
+            let Some(entry) = walk.next() else {
                 self.current = None;
                 continue;
             };
             let Ok(entry) = entry else { continue };
-            let Ok(kind) = entry.file_type() else {
-                continue;
-            };
-            if kind.is_dir() {
-                self.directories.push(entry.path());
-            } else if kind.is_file() {
-                let path = entry.path();
-                if (self.accepts)(&path) {
-                    return Some(path);
-                }
+            if entry.file_type().is_file() && (self.accepts)(entry.path()) {
+                return Some(entry.into_path());
             }
         }
     }
@@ -59,14 +57,14 @@ impl Iterator for SessionFiles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::symlink;
     use std::process::Command;
 
     #[test]
     fn walks_many_roots_and_deep_trees_with_a_low_open_file_limit() {
         if std::env::var_os("SESSION_FILES_LOW_FD_CHILD").is_none() {
-            let root =
-                std::env::temp_dir().join(format!("session-files-limits-{}", std::process::id()));
+            let root = tempfile::tempdir().unwrap();
             let output = Command::new("sh")
                 .args([
                     "-c",
@@ -75,10 +73,9 @@ mod tests {
                 ])
                 .arg(std::env::current_exe().unwrap())
                 .arg("session_files::tests::walks_many_roots_and_deep_trees_with_a_low_open_file_limit")
-                .env("SESSION_FILES_LOW_FD_CHILD", &root)
+                .env("SESSION_FILES_LOW_FD_CHILD", root.path())
                 .output()
                 .unwrap();
-            fs::remove_dir_all(root).unwrap();
             assert!(
                 output.status.success(),
                 "child failed:\n{}\n{}",
@@ -115,7 +112,8 @@ mod tests {
 
     #[test]
     fn walks_nested_files_without_following_symlinks_or_matching_other_extensions() {
-        let root = std::env::temp_dir().join(format!("session-files-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
         fs::create_dir_all(root.join("nested/deep")).unwrap();
         for name in [
             "first.jsonl",
@@ -124,9 +122,9 @@ mod tests {
         ] {
             fs::write(root.join(name), "").unwrap();
         }
-        symlink(&root, root.join("nested/cycle")).unwrap();
+        symlink(root, root.join("nested/cycle")).unwrap();
         symlink(root.join("first.jsonl"), root.join("linked.jsonl")).unwrap();
-        let mut found: Vec<_> = SessionFiles::new(&root, |path| {
+        let mut found: Vec<_> = SessionFiles::new(root, |path| {
             path.extension()
                 .is_some_and(|extension| extension == "jsonl")
         })
@@ -140,6 +138,5 @@ mod tests {
             SessionFiles::new(&root.join("missing"), |_| true).count(),
             0
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }

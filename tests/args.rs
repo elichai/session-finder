@@ -53,7 +53,8 @@ fn help_takes_precedence_over_invalid_public_arguments() {
 
 #[test]
 fn print_reports_missing_and_ambiguous_ids_without_selecting_a_session() {
-    let root = std::env::temp_dir().join(format!("session-lookup-{}", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     fs::create_dir_all(root.join("claude")).unwrap();
     fs::create_dir_all(root.join("codex")).unwrap();
     let id = "123e4567-e89b-12d3-a456-426614174000";
@@ -112,5 +113,4 @@ fn print_reports_missing_and_ambiguous_ids_without_selecting_a_session() {
         String::from_utf8(output.stdout).unwrap(),
         format!("cd -- '/work' && claude --resume '{id}'\n")
     );
-    fs::remove_dir_all(root).unwrap();
 }

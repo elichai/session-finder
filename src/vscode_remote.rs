@@ -3,7 +3,12 @@
 //! Server storage has no `workspace.json`; its directory name is
 //! `md5("vscode-remote://ssh-remote%2B<host><folder>")`. Copilot's debug log records the
 //! workspace folder, so a candidate is trusted only when it reproduces that hash.
-use crate::{codex::is_uuid, push_url_encoded, vscode, vscode_open, BorrowedStr, Session};
+
+use crate::{
+    is_uuid, percent_encode_component, percent_encode_path, vscode, vscode_open, BorrowedStr,
+    Session,
+};
+use md5::{Digest, Md5};
 use std::{
     collections::HashSet,
     fs,
@@ -14,6 +19,7 @@ use std::{
 const MARKER: &str = "workspace with the following folders:";
 const SCAN_BYTES: u64 = 1024 * 1024;
 const MAX_LOGS: usize = 32;
+const MAX_NESTING: u8 = 4;
 
 /// `vscode://vscode-remote/ssh-remote+HOST/FOLDER?session=...` for a verified server chat.
 pub fn url(session: &Session) -> Option<String> {
@@ -28,6 +34,7 @@ pub fn url(session: &Session) -> Option<String> {
     if !is_uuid(&session.id) || hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    let expected = u128::from_str_radix(hash, 16).ok()?.to_be_bytes();
     let hosts = hosts();
     let mut seen = HashSet::new();
     let mut matches = |folder: &str| {
@@ -38,12 +45,13 @@ pub fn url(session: &Session) -> Option<String> {
         hosts
             .iter()
             .find(|host| {
-                hex(&md5(["vscode-remote://ssh-remote%2B", host, &path]
-                    .concat()
-                    .as_bytes()))
-                    == hash
+                let mut hasher = Md5::new();
+                hasher.update(b"vscode-remote://ssh-remote%2B");
+                hasher.update(host.as_bytes());
+                hasher.update(path.as_bytes());
+                hasher.finalize().as_slice() == expected
             })
-            .map(|host| [host.as_str(), &path].concat())
+            .map(|host| format!("{host}{path}"))
     };
     let chat = storage.join("GitHub.copilot-chat");
     // This chat's own files first, then its workspace siblings (same folder by construction).
@@ -68,7 +76,7 @@ pub fn url(session: &Session) -> Option<String> {
         })
         .or_else(|| {
             // Older chats lack the prompt; tool calls still mention files inside the folder.
-            ordered("transcripts", [session.id.as_str(), ".jsonl"].concat())
+            ordered("transcripts", format!("{}.jsonl", session.id))
                 .flat_map(|file| mentioned_folders(&file))
                 .find_map(|folder| matches(&folder))
         })?;
@@ -76,15 +84,10 @@ pub fn url(session: &Session) -> Option<String> {
         vscode::Editor::Code => "vscode",
         vscode::Editor::Insiders => "vscode-insiders",
     };
-    let mut url = [
-        scheme,
-        "://vscode-remote/ssh-remote+",
-        &target,
-        "?windowId=_blank&session=",
-    ]
-    .concat();
-    push_url_encoded(&mut url, vscode_open::chat_resource(&session.id).as_bytes());
-    Some(url)
+    Some(format!(
+        "{scheme}://vscode-remote/ssh-remote+{target}?windowId=_blank&session={}",
+        percent_encode_component(vscode_open::chat_resource(&session.id).as_bytes()),
+    ))
 }
 
 /// Remote-SSH authorities usually match this server's full or short host name.
@@ -115,7 +118,10 @@ fn read_prefix(path: &Path) -> String {
 }
 
 // Decode quoted strings, including JSON arguments embedded inside other string values.
-fn strings(text: &str, visit: &mut impl FnMut(&str)) {
+fn strings(text: &str, depth: u8, visit: &mut impl FnMut(&str)) {
+    if depth >= MAX_NESTING {
+        return;
+    }
     for line in text.lines() {
         let mut rest = line;
         while let Some(index) = rest.find('"') {
@@ -127,7 +133,7 @@ fn strings(text: &str, visit: &mut impl FnMut(&str)) {
                 break;
             };
             visit(&value);
-            strings(&value, visit);
+            strings(&value, depth + 1, visit);
             rest = &input[values.byte_offset()..];
         }
     }
@@ -137,12 +143,12 @@ fn strings(text: &str, visit: &mut impl FnMut(&str)) {
 fn logged_folders(path: &Path) -> Vec<String> {
     let text = read_prefix(path);
     let mut folders: Vec<String> = Vec::new();
-    strings(&text, &mut |value| {
+    strings(&text, 0, &mut |value| {
         for (index, _) in value.match_indices(MARKER) {
             let rest = &value[index + MARKER.len()..];
             let decoded;
             let rest = if rest.starts_with("\\n- ") {
-                let quoted = ["\"", rest, "\""].concat();
+                let quoted = format!("\"{rest}\"");
                 let Ok(value) = serde_json::from_str::<String>(&quoted) else {
                     continue;
                 };
@@ -168,7 +174,7 @@ fn mentioned_folders(path: &Path) -> Vec<String> {
     let text = read_prefix(path);
     let mut folders = Vec::new();
     let mut seen = HashSet::new();
-    strings(&text, &mut |value| {
+    strings(&text, 0, &mut |value| {
         if !value.starts_with('/') {
             return;
         }
@@ -196,68 +202,9 @@ fn encode_path(folder: &str) -> Option<String> {
     {
         return None;
     }
-    let mut encoded = String::with_capacity(folder.len());
     let trimmed = folder.trim_end_matches('/');
     let folder = if trimmed.is_empty() { "/" } else { trimmed };
-    for (index, component) in folder.split('/').enumerate() {
-        if index > 0 {
-            encoded.push('/');
-        }
-        push_url_encoded(&mut encoded, component.as_bytes());
-    }
-    Some(encoded)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn md5(input: &[u8]) -> [u8; 16] {
-    const SHIFTS: [u32; 16] = [7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21];
-    let constants: [u32; 64] =
-        std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32);
-    let mut message = input.to_vec();
-    message.push(0x80);
-    while message.len() % 64 != 56 {
-        message.push(0);
-    }
-    message.extend_from_slice(&(input.len() as u64).wrapping_mul(8).to_le_bytes());
-    let mut state: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    for chunk in message.as_chunks::<64>().0 {
-        let words: [u32; 16] = std::array::from_fn(|i| {
-            u32::from_le_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ])
-        });
-        let [mut a, mut b, mut c, mut d] = state;
-        for i in 0..64 {
-            let (mix, word) = match i / 16 {
-                0 => ((b & c) | (!b & d), i),
-                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
-                2 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | !d), (7 * i) % 16),
-            };
-            let sum = mix
-                .wrapping_add(a)
-                .wrapping_add(constants[i])
-                .wrapping_add(words[word]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(sum.rotate_left(SHIFTS[i / 16 * 4 + i % 4]));
-        }
-        for (value, add) in state.iter_mut().zip([a, b, c, d]) {
-            *value = value.wrapping_add(add);
-        }
-    }
-    let mut digest = [0; 16];
-    for (bytes, value) in digest.as_chunks_mut::<4>().0.iter_mut().zip(state) {
-        bytes.copy_from_slice(&value.to_le_bytes());
-    }
-    digest
+    Some(percent_encode_path(folder.as_bytes()).to_string())
 }
 
 #[cfg(test)]
@@ -265,18 +212,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn md5_matches_known_digests_and_vscode_remote_storage() {
-        assert_eq!(hex(&md5(b"")), "d41d8cd98f00b204e9800998ecf8427e");
-        assert_eq!(hex(&md5(b"abc")), "900150983cd24fb0d6963f7d28e17f72");
-        assert_eq!(
-            hex(&md5(b"The quick brown fox jumps over the lazy dog")),
-            "9e107d9d372bb6826bd81d3542a419d6"
+    fn md5_matches_vscode_remote_storage_digest() {
+        let digest = Md5::digest(
+            b"vscode-remote://ssh-remote%2Bepgd035/mobileye/SW_archive/amitait/trees/app_09_26_v2/app/validation/integration_tests",
         );
         assert_eq!(
-            hex(&md5(
-                b"vscode-remote://ssh-remote%2Bepgd035/mobileye/SW_archive/amitait/trees/app_09_26_v2/app/validation/integration_tests"
-            )),
-            "c00a0e80c920b5ac20d8b6e604c557d0"
+            digest.as_slice(),
+            0xc00a_0e80_c920_b5ac_20d8_b6e6_04c5_57d0_u128.to_be_bytes()
         );
     }
 
@@ -289,9 +231,8 @@ mod tests {
 
     #[test]
     fn reads_single_and_double_escaped_workspace_prompts() {
-        let dir = std::env::temp_dir().join(format!("sf-remote-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let log = dir.join("main.jsonl");
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("main.jsonl");
         fs::write(
             &log,
             concat!(
@@ -304,7 +245,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(logged_folders(&log), ["/work/one", "/work/two"]);
-        let transcript = dir.join("t.jsonl");
+        let transcript = dir.path().join("t.jsonl");
         fs::write(
             &transcript,
             r#"{"args":{"filePath":"/work/app/src/a.rs","b":"/work/app/src/b.rs:12"}}"#,
@@ -321,6 +262,5 @@ mod tests {
                 "/work/app/src/b.rs:12",
             ]
         );
-        fs::remove_dir_all(dir).unwrap();
     }
 }

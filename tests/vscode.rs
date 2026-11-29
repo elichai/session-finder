@@ -26,7 +26,8 @@ fn events(id: &str, request: &str) -> String {
 
 #[test]
 fn vscode_copilot_chat_history_is_searchable_with_and_without_workspace_metadata() {
-    let root = std::env::temp_dir().join(format!("session-vscode-{}", std::process::id()));
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
     let storage = root.join(".vscode-server/data/User/workspaceStorage");
     let local = storage.join("0123abcd");
     fs::create_dir_all(&local).unwrap();
@@ -56,7 +57,7 @@ fn vscode_copilot_chat_history_is_searchable_with_and_without_workspace_metadata
         let mut command = Command::new(env!("CARGO_BIN_EXE_session-finder"));
         command
             .args(args)
-            .env("HOME", &root)
+            .env("HOME", root)
             .env_remove("SESSION_FINDER_VSCODE_ROOT")
             .env("SESSION_FINDER_CLAUDE_ROOT", root.join("missing"))
             .env("SESSION_FINDER_CODEX_ROOT", root.join("missing"))
@@ -127,5 +128,4 @@ fn vscode_copilot_chat_history_is_searchable_with_and_without_workspace_metadata
     let list = String::from_utf8(run(&["--list"], false).stdout).unwrap();
     assert!(!list.contains(LOCAL));
     assert!(list.contains(REMOTE));
-    fs::remove_dir_all(root).unwrap();
 }

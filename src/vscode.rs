@@ -1,4 +1,6 @@
-use crate::{codex::is_uuid, copilot, session_files::SessionFiles, Session, Source};
+//! VS Code workspace storage discovery, metadata resolution, and `file://` URI decoding.
+
+use crate::{copilot, file_modified_secs, is_uuid, session_files::SessionFiles, Session, Source};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
@@ -6,7 +8,6 @@ use std::{
     io::{self, BufReader},
     os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 /// Default VS Code `workspaceStorage` directories, relative to `$HOME`.
@@ -106,11 +107,7 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     let Some(id) = session_id(path) else {
         return Ok(None);
     };
-    let modified = fs::metadata(path)?
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs() as i64;
+    let modified = file_modified_secs(path)?;
     copilot::parse_events(
         Source::VsCode,
         id,
@@ -119,22 +116,16 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     )
 }
 
-/// Resolve the sidecar after loading cached text so sidecar changes take effect immediately.
+/// Resolve `workspace.json` metadata after loading cached text so workspace changes take effect immediately.
 pub fn resolve_context(path: &Path, session: &mut Session) {
-    let storage = if path
+    let storage = match path
         .parent()
         .and_then(Path::file_name)
-        .is_some_and(|name| name == "chatSessions")
+        .and_then(|n| n.to_str())
     {
-        path.ancestors().nth(2)
-    } else if path
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == "transcripts")
-    {
-        path.ancestors().nth(3)
-    } else {
-        None
+        Some("chatSessions") => path.ancestors().nth(2),
+        Some("transcripts") => path.ancestors().nth(3),
+        _ => None,
     };
     let context = session.vscode.get_or_insert_with(Context::default);
     context.editor = if path.components().any(|part| {
@@ -210,18 +201,20 @@ pub(crate) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     if encoded.first() != Some(&b'/') {
         return None;
     }
-    let mut bytes = Vec::with_capacity(encoded.len());
-    let mut rest = encoded;
-    while let Some((&byte, tail)) = rest.split_first() {
-        if byte == b'%' {
-            let hex = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(hex, 16).ok()?);
-            rest = &tail[2..];
+    // Reject malformed escapes explicitly; percent_decode leaves invalid `%` literals as-is.
+    let mut index = 0;
+    while index < encoded.len() {
+        if encoded[index] == b'%' {
+            let hex = encoded.get(index + 1..index + 3)?;
+            if !hex.iter().all(u8::is_ascii_hexdigit) {
+                return None;
+            }
+            index += 3;
         } else {
-            bytes.push(byte);
-            rest = tail;
+            index += 1;
         }
     }
+    let bytes: Vec<u8> = percent_encoding::percent_decode(encoded).collect();
     if bytes.contains(&0) {
         return None;
     }

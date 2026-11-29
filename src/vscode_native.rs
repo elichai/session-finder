@@ -1,7 +1,9 @@
-use crate::{vscode, BorrowedStr, Session, Source};
+//! Parser for VS Code native chat snapshots (`.json`) and mutation journals (`.jsonl`).
+
+use crate::{file_modified_secs, is_uuid, vscode, BorrowedStr, Session, Source};
 use serde::Deserialize;
 use serde_json::{value::RawValue, Value};
-use std::{fs, io, path::Path, time::UNIX_EPOCH};
+use std::{fs, io, path::Path};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,7 +103,7 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     let Some(id) = path
         .file_stem()
         .and_then(|id| id.to_str())
-        .filter(|id| crate::codex::is_uuid(id))
+        .filter(|id| is_uuid(id))
     else {
         return Ok(None);
     };
@@ -113,12 +115,7 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     Ok(
         parse_content(id, &fs::read(path)?, journal).map(|mut session| {
             if session.updated == 0 {
-                session.updated = fs::metadata(path)
-                    .and_then(|metadata| metadata.modified())
-                    .ok()
-                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-                    .and_then(|modified| i64::try_from(modified.as_secs()).ok())
-                    .unwrap_or_default();
+                session.updated = file_modified_secs(path).unwrap_or_default().max(0);
             }
             session
         }),
@@ -184,7 +181,7 @@ fn parse_content(id: &str, bytes: &[u8], journal: bool) -> Option<Session> {
             if let Some(raw) = agent.extension_id {
                 if let Ok(id) = serde_json::from_str::<StringValue<'_>>(raw.get()) {
                     participant(&mut context.participants, &id.value);
-                } else if let Ok(id) = serde_json::from_str::<BorrowedStr<'_>>(raw.get()) {
+                } else if let Some(id) = BorrowedStr::from_raw(raw) {
                     participant(&mut context.participants, &id);
                 }
             }
@@ -194,10 +191,12 @@ fn parse_content(id: &str, bytes: &[u8], journal: bool) -> Option<Session> {
         }
         if !request.is_system_initiated && !request.request_hidden_from_transcript {
             if let Some(raw) = request.message {
-                let message = serde_json::from_str::<BorrowedStr<'_>>(raw.get()).or_else(|_| {
-                    serde_json::from_str::<Message<'_>>(raw.get()).map(|message| message.text)
+                let message = BorrowedStr::from_raw(raw).or_else(|| {
+                    serde_json::from_str::<Message<'_>>(raw.get())
+                        .ok()
+                        .map(|message| message.text)
                 });
-                if let Ok(message) = message {
+                if let Some(message) = message {
                     if session.preview.is_empty() {
                         session.preview = crate::clean(&message, 200);
                     }
@@ -206,7 +205,7 @@ fn parse_content(id: &str, bytes: &[u8], journal: bool) -> Option<Session> {
             }
         }
         if let Some(raw) = request.response {
-            if let Ok(text) = serde_json::from_str::<BorrowedStr<'_>>(raw.get()) {
+            if let Some(text) = BorrowedStr::from_raw(raw) {
                 append(&mut session.assistant_text, &text);
             } else if let Ok(parts) = serde_json::from_str::<Vec<&RawValue>>(raw.get()) {
                 for part in parts {
@@ -237,7 +236,7 @@ fn participant(participants: &mut Vec<String>, value: &str) {
 }
 
 fn response_part(text: &mut String, raw: &RawValue) {
-    if let Ok(value) = serde_json::from_str::<BorrowedStr<'_>>(raw.get()) {
+    if let Some(value) = BorrowedStr::from_raw(raw) {
         append(text, &value);
         return;
     }

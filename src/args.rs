@@ -1,3 +1,5 @@
+//! CLI argument parser for public flags and internal `fzf` helper commands.
+
 use std::path::PathBuf;
 
 const UNKNOWN_ARGUMENT: &str = "unknown argument; use --help";

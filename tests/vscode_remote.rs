@@ -10,21 +10,16 @@ const ID: &str = "11111111-2222-4333-8444-555555555555";
 const TOKEN: &str = "MTExMTExMTEtMjIyMi00MzMzLTg0NDQtNTU1NTU1NTU1NTU1";
 
 struct Fixture {
+    _dir: tempfile::TempDir,
     root: PathBuf,
     storage: PathBuf,
     host: String,
 }
 
 impl Fixture {
-    fn new(label: &str, encoded_folder: &str, cwd: Option<&str>, mentioned: Option<&str>) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "session-remote-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+    fn new(_label: &str, encoded_folder: &str, cwd: Option<&str>, mentioned: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
         let host = fs::read_to_string("/proc/sys/kernel/hostname")
             .unwrap_or_else(|_| "sf-fixture-host".to_owned())
             .trim()
@@ -74,6 +69,7 @@ impl Fixture {
         .unwrap();
         fs::set_permissions(browser, fs::Permissions::from_mode(0o755)).unwrap();
         Self {
+            _dir: dir,
             root,
             storage,
             host,

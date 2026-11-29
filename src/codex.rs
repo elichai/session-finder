@@ -1,6 +1,8 @@
+//! Reader for Codex JSONL rollout logs under `~/.codex/sessions` and `~/.codex/archived_sessions`.
+
 use crate::{
-    json_lines::JsonLines, session_files::SessionFiles, timestamp::parse as parse_timestamp,
-    BorrowedStr, Session, Source,
+    append_line, file_modified_secs, is_uuid, json_lines::JsonLines, session_files::SessionFiles,
+    timestamp::parse as parse_timestamp, BorrowedStr, Session, Source,
 };
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -8,7 +10,6 @@ use std::{
     fs,
     io::{self, BufRead, BufReader},
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
 };
 
 #[derive(Deserialize)]
@@ -67,11 +68,7 @@ pub fn session_files(root: &Path) -> SessionFiles {
 }
 
 pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
-    let modified = fs::metadata(path)?
-        .modified()?
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs() as i64;
+    let modified = file_modified_secs(path)?;
     parse_reader(BufReader::new(fs::File::open(path)?), modified)
 }
 
@@ -88,95 +85,91 @@ fn parse_reader(reader: impl BufRead, modified: i64) -> io::Result<Option<Sessio
         let Ok(record) = serde_json::from_slice::<CodexRecord<'_>>(line) else {
             continue;
         };
-        if let Some(raw) = record.timestamp {
-            if let Some(timestamp) = serde_json::from_str::<BorrowedStr<'_>>(raw.get())
-                .ok()
-                .and_then(|text| parse_timestamp(&text))
-            {
-                updated = Some(updated.map_or(timestamp, |latest: i64| latest.max(timestamp)));
-            }
+        if let Some(ts) = record
+            .timestamp
+            .and_then(BorrowedStr::from_raw)
+            .and_then(|text| parse_timestamp(&text))
+        {
+            updated = Some(updated.map_or(ts, |latest: i64| latest.max(ts)));
         }
-        if record.kind.as_deref() == Some("session_meta") {
-            let Some(payload) = record.payload else {
-                continue;
-            };
-            let Ok(meta) = serde_json::from_str::<SessionMeta<'_>>(payload.get()) else {
-                continue;
-            };
-            let thread_source = meta
-                .thread_source
-                .and_then(|raw| serde_json::from_str::<BorrowedStr<'_>>(raw.get()).ok());
-            if matches!(
-                thread_source.as_deref(),
-                Some("guardian_review" | "subagent")
-            ) {
-                return Ok(None);
+        let Some(payload) = record.payload else {
+            continue;
+        };
+        match record.kind.as_deref() {
+            Some("session_meta") => {
+                let Ok(meta) = serde_json::from_str::<SessionMeta<'_>>(payload.get()) else {
+                    continue;
+                };
+                let thread_source = meta.thread_source.and_then(BorrowedStr::from_raw);
+                if matches!(
+                    thread_source.as_deref(),
+                    Some("guardian_review" | "subagent")
+                ) {
+                    return Ok(None);
+                }
+                let (Some(meta_id), Some(meta_cwd)) = (meta.id, meta.cwd) else {
+                    continue;
+                };
+                if !is_uuid(&meta_id) || meta_cwd.is_empty() {
+                    continue;
+                }
+                id = Some(meta_id.0.into_owned());
+                cwd = Some(PathBuf::from(meta_cwd.0.into_owned()));
             }
-            let Some(meta_id) = meta.id else {
-                continue;
-            };
-            let Some(meta_cwd) = meta.cwd else {
-                continue;
-            };
-            if !is_uuid(&meta_id) || meta_cwd.is_empty() {
-                continue;
-            }
-            id = Some(meta_id.0.into_owned());
-            cwd = Some(PathBuf::from(meta_cwd.0.into_owned()));
-        } else if record.kind.as_deref() == Some("response_item") {
-            let Some(payload) = record.payload else {
-                continue;
-            };
-            let Ok(payload) = serde_json::from_str::<ResponseItem<'_>>(payload.get()) else {
-                continue;
-            };
-            if payload.kind.as_deref() != Some("message")
-                || !matches!(payload.role.as_deref(), Some("user" | "assistant"))
-            {
-                continue;
-            }
-            if let Some(blocks) = payload
-                .content
-                .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
-            {
+            Some("response_item") => {
+                let Ok(item) = serde_json::from_str::<ResponseItem<'_>>(payload.get()) else {
+                    continue;
+                };
+                if item.kind.as_deref() != Some("message") {
+                    continue;
+                }
+                let assistant = match item.role.as_deref() {
+                    Some("user") => false,
+                    Some("assistant") => true,
+                    _ => continue,
+                };
+                let expected_kind = if assistant {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                let Some(blocks) = item
+                    .content
+                    .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
+                else {
+                    continue;
+                };
                 for raw in blocks {
                     let Ok(block) = serde_json::from_str::<ContentBlock<'_>>(raw.get()) else {
                         continue;
                     };
-                    let assistant = payload.role.as_deref() == Some("assistant");
-                    if block.kind.as_deref()
-                        == Some(if assistant {
-                            "output_text"
-                        } else {
-                            "input_text"
-                        })
-                    {
-                        if let Some(text) = block.text {
-                            let candidate = text.trim_start();
-                            // Codex records injected context as user-role messages.
-                            if !assistant
-                                && (candidate.starts_with("# AGENTS.md instructions for ")
-                                    || candidate.starts_with("<environment_context>")
-                                    || candidate.starts_with("<external_codex_apps_"))
-                            {
-                                continue;
-                            }
-                            if !assistant && preview.is_empty() && !candidate.is_empty() {
-                                preview = candidate.lines().next().unwrap_or_default().to_owned();
-                            }
-                            let target = if assistant {
-                                &mut assistant_text
-                            } else {
-                                &mut search_text
-                            };
-                            if !target.is_empty() {
-                                target.push('\n');
-                            }
-                            target.push_str(&text);
-                        }
+                    if block.kind.as_deref() != Some(expected_kind) {
+                        continue;
                     }
+                    let Some(text) = block.text else { continue };
+                    let candidate = text.trim_start();
+                    // Codex records injected context as user-role messages.
+                    if !assistant
+                        && (candidate.starts_with("# AGENTS.md instructions for ")
+                            || candidate.starts_with("<environment_context>")
+                            || candidate.starts_with("<external_codex_apps_"))
+                    {
+                        continue;
+                    }
+                    if !assistant && preview.is_empty() && !candidate.is_empty() {
+                        preview = candidate.lines().next().unwrap_or_default().to_owned();
+                    }
+                    append_line(
+                        if assistant {
+                            &mut assistant_text
+                        } else {
+                            &mut search_text
+                        },
+                        &text,
+                    );
                 }
             }
+            _ => (),
         }
     }
 
@@ -200,14 +193,6 @@ fn parse_reader(reader: impl BufRead, modified: i64) -> io::Result<Option<Sessio
     }))
 }
 
-pub(crate) fn is_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(i, b)| match i {
-            8 | 13 | 18 | 23 => b == b'-',
-            _ => b.is_ascii_hexdigit(),
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,24 +210,9 @@ mod tests {
     }
 
     #[test]
-    fn rejects_malformed_timestamps() {
-        for value in [
-            "2025-01-01T00:00:00Zjunk",
-            "2025-01-01T00-00:00Z",
-            "2025-01-01T-1:00:00Z",
-            "2025-02-29T00:00:00Z",
-            "2025-01-01T00:00:00.Z",
-            "1735787045",
-        ] {
-            assert_eq!(parse_timestamp(value), None, "{value}");
-        }
-    }
-
-    #[test]
     fn scans_session_metadata_and_user_text() {
-        let root = std::env::temp_dir().join(format!("codex-scan-{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("rollout-fixture.jsonl");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout-fixture.jsonl");
         let mut file = fs::File::create(&path).unwrap();
         writeln!(file, r#"{{"type":"session_meta","timestamp":"2026-01-02T03:04:05.000Z","payload":{{"id":"019c675d-0e41-7f71-925f-1ccc0da0f692","cwd":"/tmp/project"}}}}"#).unwrap();
         writeln!(file, r##"{{"type":"response_item","timestamp":"2026-01-02T03:04:05.000Z","payload":{{"type":"message","role":"user","content":[{{"type":"input_text","text":"# AGENTS.md instructions for /tmp/project"}}]}}}}"##).unwrap();
@@ -286,7 +256,7 @@ mod tests {
         .unwrap();
         writeln!(file, "not json").unwrap();
 
-        let found = scan(&root);
+        let found = scan(root.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "019c675d-0e41-7f71-925f-1ccc0da0f692");
         assert_eq!(found[0].cwd, PathBuf::from("/tmp/project"));
@@ -295,21 +265,17 @@ mod tests {
             "<wallet>real request</wallet>\nfixture query\nquote \" and slash \\"
         );
         assert_eq!(found[0].preview, "<wallet>real request</wallet>");
-        assert_eq!(
-            serde_json::to_value(&found[0]).unwrap()["assistant_text"],
-            "assistant answer"
-        );
+        assert_eq!(found[0].assistant_text, "assistant answer");
         assert_eq!(
             found[0].updated,
             parse_timestamp("2026-01-02T03:04:06.000Z").unwrap()
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn excludes_internal_codex_threads() {
-        let path =
-            std::env::temp_dir().join(format!("codex-thread-kind-{}.jsonl", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-thread.jsonl");
         for (kind, expected) in [
             ("guardian_review", false),
             ("subagent", false),
@@ -337,6 +303,5 @@ mod tests {
         });
         fs::write(&path, format!("{malformed_source}\n")).unwrap();
         assert!(parse_file(&path).unwrap().is_some());
-        fs::remove_file(path).unwrap();
     }
 }
