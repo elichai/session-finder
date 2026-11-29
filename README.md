@@ -210,7 +210,7 @@ The OpenCode integration tests bind isolated local Unix sockets under `/tmp`.
 
 ## Releasing
 
-The `CI` workflow runs formatting, Clippy, Rust tests, and JS helper tests on every pull request and push to `main` (Linux and macOS). The `Portable binaries` workflow builds and tests all four release targets on `v*` tags, manual runs, and pull requests that touch `Cargo.toml`, `Cargo.lock`, or `.github/workflows/release.yml`, uploading archives as workflow artifacts without publishing a release. CI checks fail if Linux binaries require an ELF interpreter or shared libraries, or if macOS binaries link non-system dylibs.
+The `CI` workflow runs formatting, Clippy, Rust tests, and JS helper tests on every pull request and push to `main` (Linux and macOS). The `Portable binaries` workflow builds and tests all four release targets on `v*` tags and manual (`workflow_dispatch`) runs; manual runs upload archives as workflow artifacts without publishing a release. CI checks fail if Linux binaries require an ELF interpreter or shared libraries, or if macOS binaries link non-system dylibs.
 
 To publish a release:
 
