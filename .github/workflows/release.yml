@@ -13,6 +13,11 @@ defaults:
     shell: bash
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      release: true
+
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
@@ -55,11 +60,8 @@ jobs:
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[0].version')
           test "$RELEASE_TAG" = "v$version"
-      - name: Build and test release target
-        run: |
-          cargo test --locked --release --target "$TARGET"
-          cargo build --locked --release --target "$TARGET"
-          node --test cursor-extension/extension.test.js opencode-plugin/gui.test.cjs
+      - name: Build release binary
+        run: cargo build --locked --release --target "$TARGET"
       - name: Check runtime dependencies
         run: |
           binary="target/$TARGET/release/session-finder"
@@ -74,21 +76,6 @@ jobs:
             otool -L "$binary" > dylibs.txt
             awk 'NR > 1 && $1 !~ /^\/usr\/lib\// && $1 !~ /^\/System\/Library\// { print; bad=1 } END { exit bad }' dylibs.txt
           fi
-      - name: Smoke test without history or fzf
-        env:
-          SESSION_FINDER_CLAUDE_ROOT: /nonexistent/claude
-          SESSION_FINDER_CODEX_ROOT: /nonexistent/codex
-          SESSION_FINDER_CODEX_ARCHIVE_ROOT: /nonexistent/archived
-          SESSION_FINDER_COPILOT_ROOT: /nonexistent/copilot
-          SESSION_FINDER_VSCODE_ROOT: /nonexistent/vscode
-          SESSION_FINDER_CURSOR_DB: /nonexistent/cursor.db
-          SESSION_FINDER_OPENCODE_DB: /nonexistent/opencode.db
-        run: |
-          export SESSION_FINDER_CACHE="$RUNNER_TEMP/session-finder/index.json"
-          binary="target/$TARGET/release/session-finder"
-          "$binary" --help
-          "$binary" --list > sessions.txt
-          test ! -s sessions.txt
       - name: Package
         run: |
           mkdir -p dist
@@ -104,7 +91,7 @@ jobs:
   publish:
     name: Publish tagged release
     if: startsWith(github.ref, 'refs/tags/')
-    needs: build
+    needs: [ci, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
