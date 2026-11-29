@@ -17,8 +17,9 @@ struct Fixture {
 
 impl Fixture {
     fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "session-opencode-{label}-{}-{}",
+        // macOS's default temporary directory leaves too little room for a Unix socket.
+        let root = PathBuf::from("/tmp").join(format!(
+            "sf-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -94,6 +95,7 @@ impl Fixture {
         command
             .env_clear()
             .env("HOME", &self.root)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .env("PATH", self.root.join("bin"))
             .env("SESSION_FINDER_CACHE", self.root.join("index.json"))
             .env("SESSION_FINDER_OPENCODE_DB", &self.db)
@@ -114,6 +116,213 @@ impl Fixture {
     fn run(&self, args: &[&str]) -> String {
         success(self.command().args(args).output().unwrap())
     }
+}
+
+#[test]
+fn desktop_open_waits_for_the_exact_session_and_reports_helper_errors() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let fixture = Fixture::new("desktop");
+    let directory = fixture.root.join("cache/session-finder/opencode");
+    fs::create_dir_all(&directory).unwrap();
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = directory.join("desktop-test.sock");
+    let stale = UnixListener::bind(directory.join("desktop-stale.sock")).unwrap();
+    fs::set_permissions(
+        directory.join("desktop-stale.sock"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    drop(stale);
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    // Node can publish the socket before its listen callback tightens its mode.
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o755)).unwrap();
+    for (response, works) in [
+        (
+            serde_json::json!({"ok":true,"id":ID,"cwd":fixture.cwd}),
+            true,
+        ),
+        (
+            serde_json::json!({"ok":false,"error":"Desktop has a different workspace"}),
+            false,
+        ),
+        (
+            serde_json::json!({"ok":true,"id":"ses_other","cwd":fixture.cwd}),
+            false,
+        ),
+    ] {
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("desktop helper did not receive a request: {error}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(
+                    request,
+                    serde_json::json!({"version":1,"id":ID,"cwd":fixture.cwd})
+                );
+                writeln!(stream.get_mut(), "{response}").unwrap();
+            });
+            let output = fixture.command().args(["--open", ID]).output().unwrap();
+            // Report a missing implementation before waiting on the listener.
+            if !works || output.status.success() {
+                server.join().unwrap();
+            } else {
+                panic!("{}", String::from_utf8_lossy(&output.stderr));
+            }
+            assert_eq!(
+                output.status.success(),
+                works,
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if works {
+                assert!(String::from_utf8_lossy(&output.stdout).contains(ID));
+            }
+        });
+    }
+    let other_path = directory.join("desktop-other.sock");
+    let other = UnixListener::bind(&other_path).unwrap();
+    fs::set_permissions(&other_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ambiguous = fixture.command().args(["--open", ID]).output().unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambiguous.stderr).contains("Multiple OpenCode desktop helpers")
+    );
+    use std::io::Read;
+    for listener in [&listener, &other] {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut request = Vec::new();
+        stream.read_to_end(&mut request).unwrap();
+        assert!(
+            request.is_empty(),
+            "ambiguous helpers must receive no open request"
+        );
+    }
+}
+
+#[test]
+fn desktop_cold_open_launches_the_native_handler_then_waits_for_its_helper() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::time::{Duration, Instant};
+    let fixture = Fixture::new("cold");
+    let launcher = fixture.root.join("bin").join(if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    });
+    fs::write(
+        &launcher,
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$LAUNCH_LOG\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let log = fixture.root.join("launch-log");
+    std::thread::scope(|scope| {
+        let server = scope.spawn(|| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !log.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                fs::read_to_string(&log).unwrap(),
+                "opencode://session-finder\n"
+            );
+            let directory = fixture.root.join("cache/session-finder/opencode");
+            fs::create_dir_all(&directory).unwrap();
+            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = directory.join("desktop-cold.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("cold desktop helper: {error}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap(),
+                serde_json::json!({"version":1,"id":ID,"cwd":fixture.cwd})
+            );
+            writeln!(
+                reader.get_mut(),
+                "{}",
+                serde_json::json!({"ok":true,"id":ID,"cwd":fixture.cwd})
+            )
+            .unwrap();
+        });
+        let opened = fixture
+            .command()
+            .env("LAUNCH_LOG", &log)
+            .args(["--open", ID])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(success(opened).contains(ID));
+    });
+}
+
+#[test]
+fn desktop_helper_installs_without_changing_config_or_overwriting_manual_edits() {
+    let fixture = Fixture::new("install-helper");
+    let config = fixture.root.join("config");
+    fs::create_dir_all(config.join("opencode")).unwrap();
+    let settings = config.join("opencode/opencode.jsonc");
+    fs::write(&settings, "{ /* keep comments */ }").unwrap();
+    let install = || {
+        fixture
+            .command()
+            .env("XDG_CONFIG_HOME", &config)
+            .arg("--install-opencode-helper")
+            .output()
+            .unwrap()
+    };
+    success(install());
+    let bundle = config.join("opencode/plugins/session-finder-opencode/gui-experimental.cjs");
+    assert!(fs::read_to_string(&bundle).unwrap().contains("setup"));
+    assert_eq!(
+        fs::read_to_string(&settings).unwrap(),
+        "{ /* keep comments */ }"
+    );
+    success(install());
+    fs::write(&bundle, "// manual edit").unwrap();
+    assert!(!install().status.success());
+    assert_eq!(fs::read_to_string(bundle).unwrap(), "// manual edit");
 }
 
 fn success(output: Output) -> String {

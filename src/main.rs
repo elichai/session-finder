@@ -5,6 +5,7 @@ mod copilot;
 mod cursor;
 mod json_lines;
 mod opencode;
+mod opencode_open;
 mod picker;
 mod session_files;
 mod timestamp;
@@ -106,6 +107,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             picker::print_header();
             return Ok(());
         }
+        Action::InstallOpenCodeHelper => {
+            let directory = opencode_open::install()?;
+            println!("Installed OpenCode desktop helper at {}. Restart OpenCode once, then use Ctrl-O or --open.", directory.display());
+            return Ok(());
+        }
         Action::PickerPreview { path, fuzzy, query } => {
             return Ok(picker::print_preview(path, query, *fuzzy)?);
         }
@@ -114,13 +120,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args.action == Action::Help {
         print!(concat!(
             "Usage: session-finder [--fuzzy] [--list | --print SESSION_ID | --open SESSION_ID] [--rebuild]\n\n",
+            "       session-finder --install-opencode-helper\n\n",
             "Search local Claude, Codex, Copilot CLI, OpenCode, VS Code chat, and Cursor sessions, most recent first.\n",
             "VS Code includes Copilot and other native Chat participants.\n",
             "Search matches the typed phrase; --fuzzy enables loose subsequence matching.\n",
             "Both modes use literal characters and smart case, without extended-search operators.\n",
             "Enter copies the resume command. Ctrl-O opens a supported app session. Esc cancels.\n",
             "Copilot CLI sessions resume in a terminal; use Enter or --print.\n",
-            "OpenCode sessions resume in an OpenCode v2 terminal; use Enter or --print.\n",
+            "OpenCode: Ctrl-O opens the native desktop session after --install-opencode-helper.\n",
+            "Enter copies an OpenCode v2 terminal resume command.\n",
             "VS Code native chats open in their recorded workspace, including saved .code-workspace files.\n",
             "Enter copies a resume command; Ctrl-O opens the exact native chat without a helper extension.\n",
             "Recovery-only transcripts and unknown workspaces retain workspace-opening commands.\n",
@@ -523,9 +531,6 @@ fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
 }
 
 fn gui_command(session: &Session) -> Result<Command, &'static str> {
-    if session.source == Source::OpenCode {
-        return Err("OpenCode sessions resume in a terminal; use Enter or --print to copy the resume command");
-    }
     if session.source == Source::Copilot {
         return Err("Copilot CLI has no supported desktop session link; use Enter or --print to copy its resume command");
     }
@@ -559,6 +564,15 @@ fn gui_command(session: &Session) -> Result<Command, &'static str> {
 
 fn open_gui(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     warn_if_missing(session);
+    if session.source == Source::OpenCode {
+        opencode_open::open(session)?;
+        println!(
+            "Opened OpenCode session {} in its native desktop workspace. PWD: {}",
+            session.id,
+            session.cwd.display()
+        );
+        return Ok(());
+    }
     if session.source == Source::VsCode {
         vscode_open::open(session)?;
         println!(

@@ -10,6 +10,7 @@ pub(crate) enum Action {
     List,
     Print(String),
     Open(String),
+    InstallOpenCodeHelper,
     PickerRows,
     PickerHeader,
     PickerPreview {
@@ -75,6 +76,10 @@ impl Args {
                     actions += 1;
                     parsed.action = Action::List;
                 }
+                "--install-opencode-helper" => {
+                    actions += 1;
+                    parsed.action = Action::InstallOpenCodeHelper;
+                }
                 "--print" | "--open" => {
                     actions += 1;
                     if let Some(id) = arguments.next_if(|id| !id.starts_with('-')) {
@@ -93,7 +98,7 @@ impl Args {
         if help {
             parsed.action = Action::Help;
         } else if actions > 1 {
-            return Err("choose one of --list, --print, or --open");
+            return Err("choose one of --list, --print, --open, or --install-opencode-helper");
         } else if unknown {
             return Err(UNKNOWN_ARGUMENT);
         } else if missing_id {

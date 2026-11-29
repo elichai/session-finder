@@ -234,7 +234,7 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
     }
     if fields[0].starts_with("OpenCode:") {
         output.push_str(
-            "OpenCode: Enter copies a terminal resume command; desktop opening is unavailable.\n",
+            "OpenCode: Ctrl-O opens the native desktop session (requires --install-opencode-helper). Enter copies a terminal resume command.\n",
         );
     }
     if fields[0].starts_with("VSCode:") {
@@ -335,6 +335,10 @@ mod tests {
         )
         .unwrap();
         assert!(text.contains("Enter copies a terminal resume command"));
+        assert_eq!(
+            selection(ExitStatus::from_raw(0), b"ctrl-o\nOpenCode:ses_test123\n").unwrap(),
+            Some(("OpenCode:ses_test123".into(), SelectionAction::OpenGui))
+        );
     }
 
     #[test]
