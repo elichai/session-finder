@@ -121,7 +121,11 @@ pub(crate) fn append_line(target: &mut String, text: &str) {
 
 /// Returns true only for canonical hyphenated 36-character UUID strings.
 pub(crate) fn is_uuid(value: &str) -> bool {
-    value.len() == 36 && uuid::Uuid::try_parse(value).is_ok()
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
 }
 
 pub(crate) fn percent_encode_component(bytes: &[u8]) -> impl Display + '_ {
@@ -564,6 +568,9 @@ mod tests {
             "urn:uuid:123e4567-e89b-12d3-a456-426614174000",
             "123e4567-e89b-12d3-a456-42661417400",
             "123e4567-e89b-12d3-a456-42661417400g",
+            "123e456-7e89b-12d3-a456-426614174000",
+            "123e4567_e89b-12d3-a456-426614174000",
+            "123e4567-e89b-12d3-a456-4266141740é",
         ] {
             assert!(!is_uuid(invalid), "{invalid}");
         }

@@ -3,13 +3,14 @@
 use crate::{
     claude, codex, copilot, cursor, opencode, session_files::SessionFiles, vscode, Session, Source,
 };
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
 const CACHE_VERSION: u8 = 6;
@@ -261,18 +262,31 @@ impl ChangedFile {
 
 fn parse_changed(files: Vec<ChangedFile>, debug: bool) -> io::Result<Vec<(String, CacheEntry)>> {
     let read = |file: ChangedFile| file.read(debug).transpose();
-    // Bound simultaneously open files and memory used by large JSON journals.
-    if files.len() > 1 {
-        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-        let workers = files.len().min(cpus).min(8);
-        if workers > 1 {
-            // Thread creation may be restricted. The serial path still works in that case.
-            if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(workers).build() {
-                return pool.install(|| files.into_par_iter().filter_map(read).collect());
-            }
-        }
+    if files.len() < 2 {
+        return files.into_iter().filter_map(read).collect();
     }
-    files.into_iter().filter_map(read).collect()
+
+    // Bound open files and memory use for large journals. Take one job at a
+    // time so a single large file doesn't hold up an entire batch.
+    let cpus = thread::available_parallelism().map_or(1, usize::from);
+    let workers = files.len().min(cpus).min(8);
+    let queue = Mutex::new(files.into_iter());
+    let worker = || {
+        std::iter::from_fn(|| queue.lock().unwrap().next())
+            .filter_map(read)
+            .collect::<io::Result<Vec<_>>>()
+    };
+    thread::scope(|scope| {
+        // The calling thread drains the queue even if no helpers can start.
+        let helpers: Vec<_> = (1..workers)
+            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, worker).ok())
+            .collect();
+        let mut parsed = worker()?;
+        for helper in helpers {
+            parsed.extend(helper.join().expect("session parser panicked")?);
+        }
+        Ok(parsed)
+    })
 }
 
 fn vscode_priority(session: &Session) -> (vscode::StorageFormat, i64, Option<&Path>, Option<&str>) {
