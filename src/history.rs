@@ -159,7 +159,7 @@ impl History {
         }
         let changed = pending.len();
         // Finish every fallible read before replacing the previous index.
-        next.extend(parse_changed(pending, debug)?);
+        parse_changed(pending, debug, &mut next)?;
         let removed = !previous.is_empty();
         let cache = Cache {
             version: CACHE_VERSION,
@@ -260,33 +260,46 @@ impl ChangedFile {
     }
 }
 
-fn parse_changed(files: Vec<ChangedFile>, debug: bool) -> io::Result<Vec<(String, CacheEntry)>> {
-    let read = |file: ChangedFile| file.read(debug).transpose();
+fn parse_changed(
+    files: Vec<ChangedFile>,
+    debug: bool,
+    entries: &mut HashMap<String, CacheEntry>,
+) -> io::Result<()> {
     if files.len() < 2 {
-        return files.into_iter().filter_map(read).collect();
+        for file in files {
+            entries.extend(file.read(debug)?);
+        }
+        return Ok(());
     }
 
-    // Bound open files and memory use for large journals. Take one job at a
-    // time so a single large file doesn't hold up an entire batch.
+    // Limit simultaneous file reads and memory used by large journals.
     let cpus = thread::available_parallelism().map_or(1, usize::from);
     let workers = files.len().min(cpus).min(8);
-    let queue = Mutex::new(files.into_iter());
+
+    // Pair each job with its own output slot. Only claiming the next job
+    // needs a lock, and the results stay in discovery order.
+    let mut results = Vec::with_capacity(files.len());
+    results.resize_with(files.len(), || Ok(None));
+    let queue = Mutex::new(files.into_iter().zip(&mut results));
     let worker = || {
-        std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(read)
-            .collect::<io::Result<Vec<_>>>()
-    };
-    thread::scope(|scope| {
-        // The calling thread drains the queue even if no helpers can start.
-        let helpers: Vec<_> = (1..workers)
-            .filter_map(|_| thread::Builder::new().spawn_scoped(scope, worker).ok())
-            .collect();
-        let mut parsed = worker()?;
-        for helper in helpers {
-            parsed.extend(helper.join().expect("session parser panicked")?);
+        for (file, slot) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
+            *slot = file.read(debug);
         }
-        Ok(parsed)
-    })
+    };
+
+    thread::scope(|scope| {
+        for _ in 1..workers {
+            // The main thread drains the queue even if helpers cannot start.
+            if thread::Builder::new().spawn_scoped(scope, worker).is_err() {
+                break;
+            }
+        }
+        worker();
+    });
+    for result in results {
+        entries.extend(result?);
+    }
+    Ok(())
 }
 
 fn vscode_priority(session: &Session) -> (vscode::StorageFormat, i64, Option<&Path>, Option<&str>) {
@@ -436,16 +449,16 @@ mod tests {
             job("empty", |_| Ok(None)),
             job("deleted", |_| Err(io::ErrorKind::NotFound.into())),
         ];
-        let entries = parse_changed(jobs, false).unwrap();
+        let mut entries = HashMap::new();
+        parse_changed(jobs, false, &mut entries).unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, "empty");
-        assert!(entries[0].1.session.is_none());
+        assert!(entries["empty"].session.is_none());
 
         let jobs = vec![
             job("empty", |_| Ok(None)),
             job("denied", |_| Err(io::ErrorKind::PermissionDenied.into())),
         ];
-        let error = parse_changed(jobs, false).err().unwrap();
+        let error = parse_changed(jobs, false, &mut entries).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("denied"));
     }
