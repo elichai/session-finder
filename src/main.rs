@@ -619,95 +619,80 @@ fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
     Ok(())
 }
 
-fn gui_command(session: &Session) -> Result<Command, &'static str> {
-    if session.source == Source::Copilot {
-        return Err("Copilot CLI has no supported desktop session link; use Enter or --print to copy its resume command");
-    }
-    if session.source == Source::VsCode {
-        return vscode_open::command(session, true);
-    }
-    if session.source == Source::OpenCode {
-        if !opencode::is_session_id(&session.id) || session.id.len() > 256 {
-            return Err("invalid OpenCode desktop session ID");
+fn desktop_url(session: &Session) -> io::Result<String> {
+    let id = &session.id;
+    match session.source {
+        Source::Codex if is_uuid(id) => Ok(format!("codex://threads/{id}")),
+        Source::Cursor if is_uuid(id) => Ok(format!(
+            "cursor://session-finder.cursor-session-opener/open?id={id}&cwd={}",
+            percent_encode_component(session.cwd.as_os_str().as_encoded_bytes())
+        )),
+        Source::OpenCode if id.len() <= 256 && opencode::is_session_id(id) => {
+            Ok(format!("opencode://session/{id}"))
         }
-        let mut command = Command::new(if cfg!(target_os = "macos") {
-            "open"
-        } else {
-            "xdg-open"
-        });
-        command.arg(format!("opencode://session/{}", session.id));
-        return Ok(command);
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {} desktop session ID", source_name(session.source)),
+        )),
     }
+}
+
+fn claude_command(session: &Session) -> Result<Command, &'static str> {
     if !is_uuid(&session.id) {
         return Err("session has an invalid ID");
     }
-    let command = match session.source {
-        Source::Claude => {
-            let mut command = Command::new("claude");
-            command
-                .current_dir(&session.cwd)
-                .args(["--desktop", "--resume", &session.id]);
-            command
-        }
-        Source::Codex => {
-            let mut command = Command::new("open");
-            command.arg(format!("codex://threads/{}", session.id));
-            command
-        }
-        Source::Cursor => {
-            let mut command = Command::new("open");
-            command.arg(cursor_url(session));
-            command
-        }
-        Source::Copilot | Source::OpenCode | Source::VsCode => unreachable!(),
-    };
+    let mut command = Command::new("claude");
+    command
+        .current_dir(&session.cwd)
+        .args(["--desktop", "--resume", &session.id]);
     Ok(command)
 }
 
 fn open_gui(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     warn_if_missing(session);
-    if session.source == Source::VsCode {
-        vscode_open::open(session)?;
-        println!(
-            "Requested VS Code session {} in its recorded workspace.",
-            session.id
-        );
-        return Ok(());
-    }
-    let mut command = gui_command(session)?;
-    if session.source == Source::Claude && !io::stdout().is_terminal() {
-        // Claude's desktop handoff rejects redirected output, including CLI wrappers.
-        let terminal = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open("/dev/tty")
-            .map_err(|_| "Claude Desktop opening requires a terminal")?;
-        command.stdout(terminal.try_clone()?).stderr(terminal);
-    }
-    let status = command.status().map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not open {}: {error}", source_name(session.source)),
-        )
-    })?;
-    if !status.success() {
-        return Err(format!("could not open {}: {status}", source_name(session.source)).into());
+    let name = source_name(session.source);
+    let launch_error =
+        |error: io::Error| io::Error::new(error.kind(), format!("could not open {name}: {error}"));
+    match session.source {
+        Source::Copilot => {
+            return Err("Copilot CLI has no supported desktop session link; \
+                        use Enter or --print to copy its resume command"
+                .into());
+        }
+        Source::VsCode => {
+            vscode_open::open(session)?;
+            println!(
+                "Requested VS Code session {} in its recorded workspace.",
+                session.id
+            );
+            return Ok(());
+        }
+        Source::Claude => {
+            let mut command = claude_command(session)?;
+            if !io::stdout().is_terminal() {
+                // Claude's desktop handoff rejects redirected output, including CLI wrappers.
+                let terminal = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .map_err(|_| "Claude Desktop opening requires a terminal")?;
+                command.stdout(terminal.try_clone()?).stderr(terminal);
+            }
+            let status = command.status().map_err(launch_error)?;
+            if !status.success() {
+                return Err(format!("could not open {name}: {status}").into());
+            }
+        }
+        Source::Codex | Source::Cursor | Source::OpenCode => {
+            open::that(desktop_url(session)?).map_err(launch_error)?;
+        }
     }
     println!(
-        "Requested {} session {} in its app. PWD: {}",
-        source_name(session.source),
+        "Requested {name} session {} in its app. PWD: {}",
         session.id,
         session.cwd.display()
     );
     Ok(())
-}
-
-fn cursor_url(session: &Session) -> String {
-    format!(
-        "cursor://session-finder.cursor-session-opener/open?id={}&cwd={}",
-        session.id,
-        percent_encode_component(session.cwd.as_os_str().as_encoded_bytes())
-    )
 }
 
 fn source_name(source: Source) -> &'static str {
@@ -797,7 +782,14 @@ fn resume_command(session: &Session) -> io::Result<String> {
                 shell_quote(&database.to_string_lossy()),
             )
         }
-        Source::Cursor => format!("open {}", shell_quote(&cursor_url(session))),
+        Source::Cursor => {
+            let opener = if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            format!("{opener} {}", shell_quote(&desktop_url(session)?))
+        }
         Source::VsCode if vscode_open::command(session, true).is_ok() => {
             let executable = std::env::current_exe().unwrap_or_else(|_| "session-finder".into());
             format!(
@@ -986,15 +978,13 @@ mod tests {
             archived: false,
             vscode: None,
         };
-        let command = gui_command(&session).unwrap();
-        assert_eq!(command.get_program(), "open");
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            ["codex://threads/019c675d-0e41-7f71-925f-1ccc0da0f692"]
+            desktop_url(&session).unwrap(),
+            "codex://threads/019c675d-0e41-7f71-925f-1ccc0da0f692"
         );
         session.source = Source::Claude;
         session.cwd = "/tmp/O'Brien; echo bad".into();
-        let command = gui_command(&session).unwrap();
+        let command = claude_command(&session).unwrap();
         assert_eq!(command.get_program(), "claude");
         assert_eq!(command.get_current_dir(), Some(session.cwd.as_path()));
         assert_eq!(
@@ -1002,26 +992,39 @@ mod tests {
             ["--desktop", "--resume", &session.id]
         );
         session.source = Source::Cursor;
-        let command = gui_command(&session).unwrap();
-        assert_eq!(command.get_program(), "open");
-        let url = cursor_url(&session);
+        let url = "cursor://session-finder.cursor-session-opener/open?id=019c675d-0e41-7f71-925f-1ccc0da0f692&cwd=%2Ftmp%2FO%27Brien%3B%20echo%20bad";
+        assert_eq!(desktop_url(&session).unwrap(), url);
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
         assert_eq!(
-            command.get_args().collect::<Vec<_>>(),
-            [std::ffi::OsStr::new(&url)]
+            resume_command(&session).unwrap(),
+            format!("{opener} '{url}'")
         );
-        assert_eq!(resume_command(&session).unwrap(), "open 'cursor://session-finder.cursor-session-opener/open?id=019c675d-0e41-7f71-925f-1ccc0da0f692&cwd=%2Ftmp%2FO%27Brien%3B%20echo%20bad'");
         session.cwd = "/tmp/é?&#".into();
-        assert!(cursor_url(&session).ends_with("cwd=%2Ftmp%2F%C3%A9%3F%26%23"));
+        assert!(desktop_url(&session)
+            .unwrap()
+            .ends_with("cwd=%2Ftmp%2F%C3%A9%3F%26%23"));
         session.id = "../new".into();
-        assert!(gui_command(&session).is_err());
+        assert!(desktop_url(&session).is_err());
+        assert!(resume_command(&session).is_err());
+        session.source = Source::Codex;
+        assert!(desktop_url(&session).is_err());
+        session.source = Source::Claude;
+        assert!(claude_command(&session).is_err());
 
         session.source = Source::OpenCode;
         session.id = "ses_bad?prompt=unexpected".into();
-        assert!(gui_command(&session).is_err());
+        assert!(desktop_url(&session).is_err());
         session.id = format!("ses_{}", "x".repeat(252));
-        assert!(gui_command(&session).is_ok());
+        assert_eq!(
+            desktop_url(&session).unwrap(),
+            format!("opencode://session/{}", session.id)
+        );
         session.id.push('x');
-        assert!(gui_command(&session).is_err());
+        assert!(desktop_url(&session).is_err());
     }
 
     #[test]

@@ -28,7 +28,7 @@ fzf --version
 
 Distribution packages may be older than 0.71.0. If yours is, install a newer binary from the [official fzf releases](https://github.com/junegunn/fzf/releases) and place it earlier in `PATH`.
 
-> **Linux platform notes:** The history panel, search, and printed terminal resume commands work on Linux. Clipboard copying (`pbcopy`) and Codex/Cursor GUI opening (`open`) currently use macOS tools. Cursor's default database path is also macOS-specific; set `SESSION_FINDER_CURSOR_DB` on Linux.
+> **Linux platform notes:** Set `SESSION_FINDER_CURSOR_DB` to Cursor's database path. Clipboard copying still requires macOS `pbcopy`. On Linux, Enter prints the command even when copying is unavailable.
 
 ### Prebuilt binaries
 
@@ -105,11 +105,13 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 | Provider | History source | Enter (copy/print) | Ctrl-O / `--open` |
 | --- | --- | --- | --- |
 | **Claude** | `~/.claude/projects` | `cd` + `claude --resume` | `claude --desktop --resume` |
-| **Codex** | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume` (restores archived) | `codex://threads/<id>` (macOS) |
+| **Codex** | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume` (restores archived) | `codex://threads/<id>` |
 | **Copilot CLI** | `~/.copilot/session-state` or `$COPILOT_HOME/session-state` | `cd` + `copilot --resume` | Terminal only |
 | **OpenCode** | SQLite (`opencode.db`, read live) | `cd` + `OPENCODE_DB=... opencode --standalone --session` | `opencode://session/<id>` (Desktop 2.4.4+) |
 | **VS Code** | `workspaceStorage` + `emptyWindowChatSessions` | `session-finder --open 'VSCode:ID'` (or workspace command) | Exact native chat in workspace (local & Remote-SSH) |
-| **Cursor** | SQLite (`state.vscdb`, read live) | `open 'cursor://...'` (macOS, via helper) | Same as Enter |
+| **Cursor** | SQLite (`state.vscdb`, read live) | `open 'cursor://...'` (macOS) or `xdg-open 'cursor://...'` (Linux) | `cursor://...` via helper |
+
+For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](https://docs.rs/open/) to ask the operating system to open a desktop link. The corresponding app must be installed and registered for its URL scheme. On Linux, the crate can try other desktop launchers if `xdg-open` fails.
 
 ### Claude Code
 
@@ -134,7 +136,7 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 - Supports v2 (`session_v2`/`session_message`/`session_part` and earlier inline v2 answers) and v1 (`session`/`message`/`part`). When v2 tables exist, they are authoritative even after deletions; older retained v1 copies are not revived.
 - Excludes child sessions, synthetic prompts, tool output, reasoning, and compaction summaries. Skips sessions without human text or a valid absolute directory. Current v2 staged reverts hide the reverted tail; ambiguous or legacy partial reverts are omitted conservatively. Legacy JSON-directory storage and remote servers are not scanned.
 - **Enter** copies `cd -- 'PWD' && OPENCODE_DB='DATABASE' opencode --standalone --session 'ses_ID'`. Using `--standalone` ensures a shared background server cannot redirect to a different store. Note that OpenCode's CLI can create a new session if the ID was deleted; see the [OpenCode CLI reference](https://opencode.ai/docs/cli).
-- **Ctrl-O** and `--open` send `opencode://session/<id>` to [OpenCode Desktop 2.4.4 or later](https://opencode.ai/changelog?area=desktop) via `open` on macOS or `xdg-open` on Linux. No plugin is needed. If you installed the old helper, you can disable it or move `session-finder-opencode` out of `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
+- **Ctrl-O** and `--open` send `opencode://session/<id>` to [OpenCode Desktop 2.4.4 or later](https://opencode.ai/changelog?area=desktop). No plugin is needed. If you installed the old helper, you can disable it or move `session-finder-opencode` out of `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
 
   OpenCode looks up the ID across connected servers and selects the workspace. The link carries only the ID. Session Finder can verify that the OS accepted the request, but cannot confirm which tab opened. If you use a custom database, make sure Desktop can access that history or use **Enter** to pin the database in the terminal command.
 
@@ -154,7 +156,7 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 ### Cursor
 
 - Reads Cursor's desktop SQLite database live on every launch (consistent read-only snapshot including committed WAL updates). Excludes subagent chats and empty drafts.
-- Both **Enter** and **Ctrl-O** open the exact existing chat in Cursor Desktop via the small local helper extension in `cursor-extension/`. Install it once on macOS:
+- **Ctrl-O** opens the exact existing chat in Cursor Desktop through the local helper extension in `cursor-extension/`. **Enter** prints a command for the same link. Install the helper once on macOS:
 
   ```sh
   cd cursor-extension
