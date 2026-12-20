@@ -121,11 +121,37 @@ pub(crate) fn append_line(target: &mut String, text: &str) {
 
 /// Returns true only for canonical hyphenated 36-character UUID strings.
 pub(crate) fn is_uuid(value: &str) -> bool {
-    value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| match index {
-            8 | 13 | 18 | 23 => byte == b'-',
-            _ => byte.is_ascii_hexdigit(),
+    const PATTERN: &[u8; 36] = b"xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+    if value.len() != PATTERN.len() {
+        return false;
+    }
+    value
+        .bytes()
+        .zip(PATTERN)
+        .fold(true, |valid, (byte, &pattern)| {
+            let matches = if pattern == b'-' {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            };
+            valid & matches
         })
+}
+
+/// Valid inputs are common. The non-short-circuiting reduction lets LLVM
+/// check multiple bytes at a time.
+pub(crate) fn valid_bytes(bytes: &[u8], check: impl Fn(u8) -> bool) -> bool {
+    bytes.iter().fold(true, |valid, &byte| valid & check(byte))
+}
+
+pub(crate) fn has_control(text: &str) -> bool {
+    if text.is_ascii() {
+        text.bytes()
+            .fold(false, |found, b| found | b.is_ascii_control())
+    } else {
+        text.chars()
+            .fold(false, |found, ch| found | ch.is_control())
+    }
 }
 
 pub(crate) fn percent_encode_component(bytes: &[u8]) -> impl Display + '_ {
@@ -573,6 +599,37 @@ mod tests {
             "123e4567-e89b-12d3-a456-4266141740é",
         ] {
             assert!(!is_uuid(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn uuid_validation_checks_every_byte_and_separator() {
+        let mut id = *b"123e4567-e89b-12d3-a456-426614174000";
+        for i in 0..id.len() {
+            let original = id[i];
+            for byte in 0..=127 {
+                id[i] = byte;
+                let expected = if original == b'-' {
+                    byte == b'-'
+                } else {
+                    byte.is_ascii_hexdigit()
+                };
+                assert_eq!(
+                    is_uuid(std::str::from_utf8(&id).unwrap()),
+                    expected,
+                    "byte {byte} at {i}"
+                );
+            }
+            id[i] = original;
+        }
+    }
+
+    #[test]
+    fn control_checks_preserve_unicode_semantics() {
+        for ch in '\0'..='\u{ff}' {
+            let text = format!("start{ch}end");
+            assert_eq!(has_control(&text), ch.is_control());
+            assert_eq!(has_control(&format!("文{text}")), ch.is_control());
         }
     }
 

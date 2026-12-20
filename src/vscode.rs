@@ -233,7 +233,7 @@ pub(crate) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     while index < encoded.len() {
         if encoded[index] == b'%' {
             let hex = encoded.get(index + 1..index + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
+            if !crate::valid_bytes(hex, |b| b.is_ascii_hexdigit()) {
                 return None;
             }
             index += 3;

@@ -46,9 +46,9 @@ fn resolve_database_path(
 pub(crate) fn is_session_id(id: &str) -> bool {
     id.strip_prefix("ses_").is_some_and(|suffix| {
         !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            && crate::valid_bytes(suffix.as_bytes(), |byte| {
+                byte.is_ascii_alphanumeric() | matches!(byte, b'_' | b'-')
+            })
     })
 }
 
@@ -178,7 +178,7 @@ fn scan_schema(
         let directory: String = row.get(1)?;
         if !is_session_id(&id)
             || !Path::new(&directory).is_absolute()
-            || directory.chars().any(char::is_control)
+            || crate::has_control(&directory)
         {
             return Ok(None);
         }

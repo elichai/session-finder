@@ -162,7 +162,7 @@ fn selection(status: ExitStatus, output: &[u8]) -> io::Result<Option<(String, Se
     let valid = key
         .split_once(':')
         .is_some_and(|(source, id)| match source {
-            "Copilot" => !id.is_empty() && !id.chars().any(char::is_control),
+            "Copilot" => !id.is_empty() && !crate::has_control(id),
             "OpenCode" => crate::opencode::is_session_id(id),
             "Claude" | "Codex" | "Cursor" | "VSCode" => is_uuid(id),
             _ => false,

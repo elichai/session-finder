@@ -29,9 +29,12 @@ pub fn url(session: &Session) -> Option<String> {
     // VS Code appends `-N` when a storage directory name is already taken.
     let hash = name
         .split_once('-')
-        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .filter(|(_, n)| !n.is_empty() && crate::valid_bytes(n.as_bytes(), |b| b.is_ascii_digit()))
         .map_or(name.as_str(), |(hash, _)| hash);
-    if !is_uuid(&session.id) || hash.len() != 32 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !is_uuid(&session.id)
+        || hash.len() != 32
+        || !crate::valid_bytes(hash.as_bytes(), |b| b.is_ascii_hexdigit())
+    {
         return None;
     }
     let expected = u128::from_str_radix(hash, 16).ok()?.to_be_bytes();
@@ -100,9 +103,9 @@ fn hosts() -> Vec<String> {
     let mut hosts = Vec::new();
     for host in [name, name.split('.').next().unwrap_or_default()] {
         if !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            && crate::valid_bytes(host.as_bytes(), |b| {
+                b.is_ascii_alphanumeric() | matches!(b, b'-' | b'.')
+            })
             && !hosts.iter().any(|known| known == host)
         {
             hosts.push(host.to_owned());
@@ -195,7 +198,7 @@ fn mentioned_folders(path: &Path) -> Vec<String> {
 fn encode_path(folder: &str) -> Option<String> {
     let path = Path::new(folder);
     if !path.is_absolute()
-        || folder.chars().any(char::is_control)
+        || crate::has_control(folder)
         || path
             .components()
             .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
