@@ -168,7 +168,7 @@ For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](
 
 ## Index, caching, and privacy
 
-- File-based history (Claude, Codex, Copilot CLI, VS Code) is cached at `~/.cache/session-finder/index.json` on both macOS and Linux.
+- File-based history (Claude, Codex, Copilot CLI, VS Code) is cached at `~/.cache/session-finder/index.json` on both macOS and Linux. New writes put each file entry on a separate line so startup can read the index incrementally. Existing single-line caches still work and switch to this layout on the next update.
 - Each entry tracks file size and modification time. Subsequent runs drop deleted files and parse only new or changed files, using up to eight workers. `--rebuild` forces a full reparse. Missing, invalid, or incompatible caches rebuild automatically.
 - Cursor and OpenCode SQLite databases are not written to the JSON cache; an open panel keeps its snapshot until `Ctrl-R` refreshes it.
 - If reading a Claude, Codex, Copilot, or VS Code file fails, loading stops with an error and leaves the existing cache untouched (files deleted mid-scan are skipped). Missing Cursor or OpenCode databases are ignored; database errors print a warning while other providers remain searchable.

@@ -329,13 +329,47 @@ fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
     sessions
 }
 
+// Keep the same JSON object as previous releases. A line boundary before
+// each entry lets us decode one file at a time without buffering the whole index.
+fn cache_header() -> String {
+    format!("{{\"version\":{CACHE_VERSION},\"entries\":{{\n")
+}
+
 fn read_cache(path: &Path) -> Cache {
-    let Ok(bytes) = fs::read(path) else {
-        return Cache::default();
-    };
-    match serde_json::from_slice::<Cache>(&bytes) {
-        Ok(cache) if cache.version == CACHE_VERSION => cache,
-        _ => Cache::default(),
+    fs::File::open(path)
+        .ok()
+        .and_then(|file| decode_cache(io::BufReader::with_capacity(128 * 1024, file)))
+        .unwrap_or_default()
+}
+
+fn decode_cache(reader: impl io::BufRead) -> Option<Cache> {
+    let mut lines = crate::json_lines::JsonLines::new(reader);
+    let header = lines.next_line().ok()??;
+    if header != cache_header().as_bytes() {
+        // Older releases wrote the entire object on one line.
+        let cache: Cache = serde_json::from_slice(header).ok()?;
+        return (cache.version == CACHE_VERSION && lines.next_line().ok()?.is_none())
+            .then_some(cache);
+    }
+    let mut entries = HashMap::new();
+    loop {
+        let line = lines.next_line().ok()??;
+        if line == b"}}" {
+            return Some(Cache {
+                version: CACHE_VERSION,
+                entries,
+            });
+        }
+        let line = if entries.is_empty() {
+            line
+        } else {
+            line.strip_prefix(b",")?
+        };
+        // Let serde handle quoted paths, including escapes and embedded colons.
+        let mut key = serde_json::Deserializer::from_slice(line).into_iter::<String>();
+        let path = key.next()?.ok()?;
+        let value = line[key.byte_offset()..].strip_prefix(b":")?;
+        entries.insert(path, serde_json::from_slice(value).ok()?);
     }
 }
 
@@ -352,7 +386,17 @@ fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
         .tempfile_in(parent)?;
     {
         let mut writer = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
-        serde_json::to_writer(&mut writer, cache)?;
+        writer.write_all(cache_header().as_bytes())?;
+        for (index, (path, entry)) in cache.entries.iter().enumerate() {
+            if index > 0 {
+                writer.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut writer, path)?;
+            writer.write_all(b":")?;
+            serde_json::to_writer(&mut writer, entry)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.write_all(b"}}")?;
         writer.flush()?;
     }
     tmp.as_file().sync_all()?;
@@ -505,6 +549,40 @@ mod tests {
         write_cache(&path, &cache).unwrap();
         assert!(read_cache(&path).entries.is_empty());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn streaming_cache_is_compatible_in_both_directions_and_rejects_partial_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.json");
+        let mut cache = Cache {
+            version: CACHE_VERSION,
+            entries: HashMap::new(),
+        };
+        for key in ["/one", "/path:with\n\"quotes\"\\and café"] {
+            cache.entries.insert(
+                key.into(),
+                CacheEntry {
+                    modified_ns: 1,
+                    len: 2,
+                    session: None,
+                },
+            );
+        }
+        let legacy = serde_json::to_vec(&cache).unwrap();
+        assert_eq!(decode_cache(legacy.as_slice()).unwrap().entries.len(), 2);
+        write_cache(&path, &cache).unwrap();
+        let bytes = fs::read(path).unwrap();
+        let parsed: Cache = serde_json::from_slice(&bytes).unwrap();
+        let streamed = decode_cache(bytes.as_slice()).unwrap();
+        for key in cache.entries.keys() {
+            assert!(parsed.entries.contains_key(key));
+            assert!(streamed.entries.contains_key(key));
+        }
+        for end in 0..bytes.len() {
+            assert!(decode_cache(&bytes[..end]).is_none());
+        }
+        assert!(decode_cache(crate::json_lines::reader_failing_after(&bytes)).is_none());
     }
 
     #[test]
