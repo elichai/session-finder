@@ -1,7 +1,7 @@
 //! Read-only SQLite scanner for Cursor desktop chat history (`state.vscdb`).
 
 use crate::{is_uuid, open_readonly_snapshot, BorrowedStr, Session, Source};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, Statement};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::io;
@@ -64,7 +64,7 @@ struct Uri<'a> {
 #[serde(rename_all = "camelCase")]
 struct Bubble<'a> {
     #[serde(rename = "type")]
-    kind: Option<u8>,
+    kind: u8,
     #[serde(borrow)]
     bubble_id: Option<BorrowedStr<'a>>,
     #[serde(borrow)]
@@ -129,8 +129,9 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
         |row| row.get::<_, bool>(0),
     )?;
     let sql = if has_headers {
+        // Strip "composerData:" on the outer row so SQLite can seek the header by primary key.
         "SELECT substr(d.key,14), CAST(d.value AS BLOB), CAST(h.value AS BLOB), h.lastUpdatedAt, h.isArchived
-         FROM cursorDiskKV d LEFT JOIN composerHeaders h ON d.key='composerData:'||h.composerId
+         FROM cursorDiskKV d LEFT JOIN composerHeaders h ON h.composerId=substr(d.key,14)
          WHERE d.key GLOB 'composerData:*' AND h.isSubagent IS NOT 1"
     } else {
         "SELECT substr(key,14), CAST(value AS BLOB), NULL, NULL, NULL
@@ -189,31 +190,7 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
             .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
         {
             for part in parts {
-                let Ok(bubble) = serde_json::from_str::<Bubble<'_>>(part.get()) else {
-                    continue;
-                };
-                if !matches!(bubble.kind, Some(1 | 2)) {
-                    continue;
-                }
-                if let Some(text) = bubble.text {
-                    session.push_message(&text, bubble.kind == Some(2));
-                } else if let Some(bubble_id) = bubble.bubble_id {
-                    let key = format!("bubbleId:{}:{bubble_id}", session.id);
-                    bubbles
-                        .query_row([key], |row| {
-                            if let Some(bytes) = row.get_ref(0)?.as_bytes_or_null()? {
-                                if let Ok(bubble) = serde_json::from_slice::<Bubble<'_>>(bytes) {
-                                    if matches!(bubble.kind, Some(1 | 2)) {
-                                        if let Some(text) = bubble.text {
-                                            session.push_message(&text, bubble.kind == Some(2));
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(())
-                        })
-                        .optional()?;
-                }
+                append_bubble(&mut session, part, &mut bubbles)?;
             }
         }
         if session.preview.is_empty() {
@@ -229,6 +206,40 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
         Ok(Some(session))
     })?;
     rows.filter_map(Result::transpose).collect()
+}
+
+fn append_bubble(
+    session: &mut Session,
+    part: &RawValue,
+    bubbles: &mut Statement<'_>,
+) -> rusqlite::Result<()> {
+    let Ok(bubble) = serde_json::from_str::<Bubble<'_>>(part.get()) else {
+        return Ok(());
+    };
+    if !matches!(bubble.kind, 1 | 2) {
+        return Ok(());
+    }
+    if let Some(text) = bubble.text {
+        session.push_message(&text, bubble.kind == 2);
+    } else if let Some(bubble_id) = bubble.bubble_id {
+        let key = format!("bubbleId:{}:{bubble_id}", session.id);
+        let mut rows = bubbles.query([key])?;
+        let Some(row) = rows.next()? else {
+            return Ok(());
+        };
+        let Some(bytes) = row.get_ref(0)?.as_bytes_or_null()? else {
+            return Ok(());
+        };
+        if let Ok(Bubble {
+            kind: kind @ (1 | 2),
+            text: Some(text),
+            ..
+        }) = serde_json::from_slice(bytes)
+        {
+            session.push_message(&text, kind == 2);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -309,6 +320,19 @@ mod tests {
             )
             .unwrap();
         assert!(scan_connection(&connection).unwrap().is_empty());
+
+        // A composer without a matching header still uses its own metadata.
+        connection
+            .execute(
+                "UPDATE composerHeaders SET composerId='123e4567-e89b-12d3-a456-426614174001'",
+                [],
+            )
+            .unwrap();
+        let found = scan_connection(&connection).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].cwd, Path::new("/original"));
+        assert_eq!(found[0].updated, 1);
+        assert!(!found[0].archived);
     }
 
     #[test]
