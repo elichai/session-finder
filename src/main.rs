@@ -5,7 +5,6 @@ mod copilot;
 mod cursor;
 mod json_lines;
 mod opencode;
-mod opencode_open;
 mod picker;
 mod session_files;
 mod timestamp;
@@ -194,7 +193,6 @@ enum SelectionAction {
 
 const HELP: &str = "\
 Usage: session-finder [--fuzzy] [--list | --print SESSION_ID | --open SESSION_ID] [--rebuild]
-       session-finder --install-opencode-helper
 
 Search local Claude, Codex, Copilot CLI, OpenCode, VS Code chat, and Cursor sessions, most recent first.
 VS Code includes Copilot and other native Chat participants.
@@ -202,7 +200,7 @@ Search matches the typed phrase; --fuzzy enables loose subsequence matching.
 Both modes use literal characters and smart case, without extended-search operators.
 Enter copies the resume command. Ctrl-O opens a supported app session. Esc cancels.
 Copilot CLI sessions resume in a terminal; use Enter or --print.
-OpenCode: Ctrl-O opens the native desktop session after --install-opencode-helper.
+OpenCode: Ctrl-O sends the session ID to OpenCode Desktop 2.4.4 or later.
 Enter copies an OpenCode v2 terminal resume command.
 VS Code native chats open in their recorded workspace, including saved .code-workspace files.
 Enter copies a resume command; Ctrl-O opens the exact native chat without a helper extension.
@@ -244,14 +242,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             picker::print_header();
             return Ok(());
         }
-        Action::InstallOpenCodeHelper => {
-            let directory = opencode_open::install()?;
-            println!(
-                "Installed OpenCode desktop helper at {}. Restart OpenCode once, then use Ctrl-O or --open.",
-                directory.display()
-            );
-            return Ok(());
-        }
         Action::PickerPreview { path, fuzzy, query } => {
             return Ok(picker::print_preview(path, query, *fuzzy)?);
         }
@@ -288,10 +278,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Action::Pick => (),
-        Action::Help
-        | Action::PickerHeader
-        | Action::InstallOpenCodeHelper
-        | Action::PickerPreview { .. } => unreachable!(),
+        Action::Help | Action::PickerHeader | Action::PickerPreview { .. } => unreachable!(),
     }
 
     if sessions.is_empty() {
@@ -639,6 +626,18 @@ fn gui_command(session: &Session) -> Result<Command, &'static str> {
     if session.source == Source::VsCode {
         return vscode_open::command(session, true);
     }
+    if session.source == Source::OpenCode {
+        if !opencode::is_session_id(&session.id) || session.id.len() > 256 {
+            return Err("invalid OpenCode desktop session ID");
+        }
+        let mut command = Command::new(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        command.arg(format!("opencode://session/{}", session.id));
+        return Ok(command);
+    }
     if !is_uuid(&session.id) {
         return Err("session has an invalid ID");
     }
@@ -667,15 +666,6 @@ fn gui_command(session: &Session) -> Result<Command, &'static str> {
 
 fn open_gui(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
     warn_if_missing(session);
-    if session.source == Source::OpenCode {
-        opencode_open::open(session)?;
-        println!(
-            "Opened OpenCode session {} in its native desktop workspace. PWD: {}",
-            session.id,
-            session.cwd.display()
-        );
-        return Ok(());
-    }
     if session.source == Source::VsCode {
         vscode_open::open(session)?;
         println!(
@@ -694,7 +684,12 @@ fn open_gui(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| "Claude Desktop opening requires a terminal")?;
         command.stdout(terminal.try_clone()?).stderr(terminal);
     }
-    let status = command.status()?;
+    let status = command.status().map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not open {}: {error}", source_name(session.source)),
+        )
+    })?;
     if !status.success() {
         return Err(format!("could not open {}: {status}", source_name(session.source)).into());
     }
@@ -1018,6 +1013,14 @@ mod tests {
         session.cwd = "/tmp/é?&#".into();
         assert!(cursor_url(&session).ends_with("cwd=%2Ftmp%2F%C3%A9%3F%26%23"));
         session.id = "../new".into();
+        assert!(gui_command(&session).is_err());
+
+        session.source = Source::OpenCode;
+        session.id = "ses_bad?prompt=unexpected".into();
+        assert!(gui_command(&session).is_err());
+        session.id = format!("ses_{}", "x".repeat(252));
+        assert!(gui_command(&session).is_ok());
+        session.id.push('x');
         assert!(gui_command(&session).is_err());
     }
 

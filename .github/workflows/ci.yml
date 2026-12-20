@@ -64,7 +64,7 @@ jobs:
       - name: Run tests
         run: |
           cargo test --locked ${{ inputs.release && '--release' || '' }} --target "$TARGET"
-          node --test cursor-extension/extension.test.js opencode-plugin/gui.test.cjs
+          node --test cursor-extension/extension.test.js
       - name: Check runtime dependencies
         run: |
           profile="${{ inputs.release && 'release' || 'debug' }}"

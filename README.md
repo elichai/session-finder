@@ -96,7 +96,6 @@ session-finder --list                    # recent-first tab-separated list
 session-finder --print SESSION_ID        # print one resume command
 session-finder --open SESSION_ID         # open that session in its app
 session-finder --rebuild                 # force a full reparse of cached files
-session-finder --install-opencode-helper # install OpenCode desktop helper plugin
 ```
 
 Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disambiguate IDs shared across providers.
@@ -108,7 +107,7 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 | **Claude** | `~/.claude/projects` | `cd` + `claude --resume` | `claude --desktop --resume` |
 | **Codex** | `~/.codex/sessions`, `~/.codex/archived_sessions` | `codex resume` (restores archived) | `codex://threads/<id>` (macOS) |
 | **Copilot CLI** | `~/.copilot/session-state` or `$COPILOT_HOME/session-state` | `cd` + `copilot --resume` | Terminal only |
-| **OpenCode** | SQLite (`opencode.db`, read live) | `cd` + `OPENCODE_DB=... opencode --standalone --session` | Native desktop app via bundled helper |
+| **OpenCode** | SQLite (`opencode.db`, read live) | `cd` + `OPENCODE_DB=... opencode --standalone --session` | `opencode://session/<id>` (Desktop 2.4.4+) |
 | **VS Code** | `workspaceStorage` + `emptyWindowChatSessions` | `session-finder --open 'VSCode:ID'` (or workspace command) | Exact native chat in workspace (local & Remote-SSH) |
 | **Cursor** | SQLite (`state.vscdb`, read live) | `open 'cursor://...'` (macOS, via helper) | Same as Enter |
 
@@ -135,15 +134,9 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 - Supports v2 (`session_v2`/`session_message`/`session_part` and earlier inline v2 answers) and v1 (`session`/`message`/`part`). When v2 tables exist, they are authoritative even after deletions; older retained v1 copies are not revived.
 - Excludes child sessions, synthetic prompts, tool output, reasoning, and compaction summaries. Skips sessions without human text or a valid absolute directory. Current v2 staged reverts hide the reverted tail; ambiguous or legacy partial reverts are omitted conservatively. Legacy JSON-directory storage and remote servers are not scanned.
 - **Enter** copies `cd -- 'PWD' && OPENCODE_DB='DATABASE' opencode --standalone --session 'ses_ID'`. Using `--standalone` ensures a shared background server cannot redirect to a different store. Note that OpenCode's CLI can create a new session if the ID was deleted; see the [OpenCode CLI reference](https://opencode.ai/docs/cli).
-- **Ctrl-O** opens the exact session in the native desktop app and its recorded workspace. Install the bundled helper once, then restart OpenCode:
+- **Ctrl-O** and `--open` send `opencode://session/<id>` to [OpenCode Desktop 2.4.4 or later](https://opencode.ai/changelog?area=desktop) via `open` on macOS or `xdg-open` on Linux. No plugin is needed. If you installed the old helper, you can disable it or move `session-finder-opencode` out of `~/.config/opencode/plugins/` (or `$XDG_CONFIG_HOME/opencode/plugins/`).
 
-  ```sh
-  session-finder --install-opencode-helper
-  ```
-
-  The helper uses OpenCode's experimental GUI plugin API (tested with desktop 2.4.2) and installs into `$XDG_CONFIG_HOME/opencode/plugins/session-finder-opencode` (default `~/.config/opencode/plugins/session-finder-opencode`). No Node/npm setup or `opencode.json` edit is needed. Identical existing files are left untouched; differing files are preserved and reported so you can back them up before updating. Keep the plugin enabled in OpenCode's settings.
-
-  When opening, Session Finder launches OpenCode via the OS `opencode:` handler if needed, connects to the helper's private Unix socket under `$XDG_CACHE_HOME/session-finder/opencode/` (default `~/.cache/session-finder/opencode/`), and waits until the helper confirms the exact mounted session and workspace without creating a replacement chat. Closed windows on macOS are restored automatically. Stale sockets are skipped; multiple live instances using the same cache directory or concurrent requests return an error. Unix socket paths must fit within 103 bytes (leave room for a 31-byte socket filename). Supports macOS and Linux with the desktop URL handler registered (native QA currently covers macOS). Connect desktop OpenCode to the same database when using custom database overrides.
+  OpenCode looks up the ID across connected servers and selects the workspace. The link carries only the ID. Session Finder can verify that the OS accepted the request, but cannot confirm which tab opened. If you use a custom database, make sure Desktop can access that history or use **Enter** to pin the database in the terminal command.
 
 ### VS Code (and Remote-SSH)
 
@@ -193,8 +186,6 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 | `SESSION_FINDER_OPENCODE_DB` | Override OpenCode SQLite database directly (highest precedence; relative paths resolve against the current working directory). |
 | `OPENCODE_DB` | OpenCode's database override (relative paths resolve under `$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`; `:memory:` has no persistent history). |
 | `XDG_DATA_HOME` | Base data directory for OpenCode's default database (default `~/.local/share`). |
-| `XDG_CONFIG_HOME` | Base config directory for `--install-opencode-helper` (default `~/.config`). |
-| `XDG_CACHE_HOME` | Base cache directory for the OpenCode desktop helper socket (default `~/.cache`). |
 | `FZF_DEFAULT_OPTS` | Passed through to `fzf` for appearance and key bindings. |
 | `BROWSER` | Client URL opener used for VS Code Remote-SSH chats. |
 | `SESSION_FINDER_DEBUG` | When set, prints timing diagnostics to stderr. |
@@ -203,10 +194,8 @@ Prefix an ID with its provider (for example `VSCode:ID` or `Claude:ID`) to disam
 
 ```sh
 cargo test
-node --test cursor-extension/extension.test.js opencode-plugin/gui.test.cjs
+node --test cursor-extension/extension.test.js
 ```
-
-The OpenCode integration tests bind isolated local Unix sockets under `/tmp`.
 
 ## Releasing
 

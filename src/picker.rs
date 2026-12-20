@@ -243,7 +243,7 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
         );
     } else if fields[0].starts_with("OpenCode:") {
         output.push_str(
-            "OpenCode: Ctrl-O opens the native desktop session (requires --install-opencode-helper). Enter copies a terminal resume command.\n",
+            "Ctrl-O opens this session in OpenCode Desktop 2.4.4 or later. Enter copies a terminal resume command.\n",
         );
     } else if fields[0].starts_with("VSCode:") {
         output.push_str(
