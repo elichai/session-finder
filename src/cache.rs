@@ -5,13 +5,24 @@ use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, BufRead};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"SFIX");
 // Bump when the schema or provider parsing policy changes.
 const VERSION: i32 = 1;
+
+// Use the same DDL for creation and validation. SQLite stores CREATE TABLE
+// without the final semicolon. Even a formatting change can cause a rebuild.
+const ENTRIES: &str = "CREATE TABLE entries(
+                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+                    metadata BLOB NOT NULL, has_text INTEGER NOT NULL
+                 )";
+const MESSAGES: &str = "CREATE TABLE messages(
+                    id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+                    prompt TEXT NOT NULL, answer TEXT NOT NULL
+                 )";
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct CacheEntry {
@@ -21,6 +32,31 @@ pub(crate) struct CacheEntry {
 }
 
 pub(crate) type Entries = HashMap<String, CacheEntry>;
+
+// Both v6 writers serialized this object. We only use it to identify the
+// cache. All indexed content comes from the original files.
+pub(crate) fn is_legacy_index(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Legacy {
+        version: u8,
+        #[serde(rename = "entries")]
+        _entries: Entries,
+    }
+    if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut reader = io::BufReader::new(file);
+    // Serde also accepts positional arrays for structs. Neither writer used them.
+    reader.fill_buf().is_ok_and(|bytes| bytes.starts_with(b"{"))
+        && matches!(
+            serde_json::from_reader::<_, Legacy>(reader),
+            Ok(Legacy { version: 6, .. })
+        )
+}
 
 // Serialize discovery through publication, including first creation and recovery.
 // A separate lock stays valid when the index is atomically replaced.
@@ -70,7 +106,14 @@ impl<'a> Index<'a> {
         .map_err(io::Error::other)?;
         let app: i32 = match db.query_row("PRAGMA application_id", [], |row| row.get(0)) {
             Ok(id) => id,
-            Err(e) if corrupt(&e) => return Ok((index, Entries::new())),
+            Err(e) if e.sqlite_error_code() == Some(ErrorCode::NotADatabase) => {
+                if is_legacy_index(path) {
+                    return Ok((index, Entries::new()));
+                }
+                return Err(io::Error::other(
+                    "unrecognized cache file, choose a different SESSION_FINDER_CACHE path",
+                ));
+            }
             Err(e) => return Err(io::Error::other(e)),
         };
         if app != APPLICATION_ID {
@@ -143,8 +186,8 @@ fn read_index(db: &Connection) -> rusqlite::Result<Option<Entries>> {
         return Ok(None);
     }
     let tables: i32 = db.query_row(
-        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('entries','messages')",
-        [],
+        "SELECT count(*) FROM sqlite_schema WHERE type='table' AND sql IN (?1,?2)",
+        [ENTRIES, MESSAGES],
         |row| row.get(0),
     )?;
     if tables != 2 {
@@ -177,16 +220,8 @@ fn update(
     db.pragma_update(None, "foreign_keys", true)?;
     let tx = db.transaction()?;
     if create {
-        tx.execute_batch(
-            "CREATE TABLE entries(
-                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
-                    metadata BLOB NOT NULL, has_text INTEGER NOT NULL
-                 );
-                 CREATE TABLE messages(
-                    id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
-                    prompt TEXT NOT NULL, answer TEXT NOT NULL
-                 );",
-        )?;
+        tx.execute(ENTRIES, [])?;
+        tx.execute(MESSAGES, [])?;
         tx.pragma_update(None, "application_id", APPLICATION_ID)?;
         tx.pragma_update(None, "user_version", VERSION)?;
     }

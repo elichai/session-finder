@@ -6,7 +6,7 @@ use crate::{
     session_files::SessionFiles,
     vscode, Session, Source,
 };
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -127,9 +127,15 @@ impl History {
         }
         let mut next = HashMap::with_capacity(previous.len());
         let mut pending = Vec::new();
+        let mut pending_paths = HashSet::new();
 
         for (files, parse, archived) in self.sources() {
             for path in files {
+                // Use the index's path key. Active Codex roots precede archives.
+                let key = path.to_string_lossy();
+                if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
+                    continue;
+                }
                 let meta = match fs::metadata(&path) {
                     Ok(meta) => meta,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -140,16 +146,20 @@ impl History {
                     .ok()
                     .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |time| time.as_nanos());
-                let key = path.to_string_lossy();
                 let len = meta.len();
-                if previous
-                    .get(key.as_ref())
-                    .is_some_and(|entry| entry.modified_ns == modified_ns && entry.len == len)
-                {
+                if previous.get(key.as_ref()).is_some_and(|entry| {
+                    entry.modified_ns == modified_ns
+                        && entry.len == len
+                        && entry
+                            .session
+                            .as_ref()
+                            .is_none_or(|s| s.archived == archived)
+                }) {
                     let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
                     next.insert(key, entry);
                     continue;
                 }
+                pending_paths.insert(key.into_owned());
                 pending.push(ChangedFile {
                     path,
                     modified_ns,
@@ -159,6 +169,7 @@ impl History {
                 });
             }
         }
+        drop(pending_paths);
         // Only stale or deleted rows remain in previous. Finish every
         // fallible source read before beginning the write transaction.
         let mut changed = Entries::with_capacity(pending.len());
@@ -170,9 +181,11 @@ impl History {
         if replacing && self.default_cache {
             // Only retire the old default after publishing the replacement.
             let old = self.cache_path.with_file_name("index.json");
-            if let Err(e) = fs::remove_file(&old) {
-                if e.kind() != io::ErrorKind::NotFound {
-                    eprintln!("Could not remove old index {}: {e}", old.display());
+            if crate::cache::is_legacy_index(&old) {
+                if let Err(e) = fs::remove_file(&old) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        eprintln!("Could not remove old index {}: {e}", old.display());
+                    }
                 }
             }
         }

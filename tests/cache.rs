@@ -6,6 +6,9 @@ use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_session-finder");
 const ID: &str = "11111111-2222-4333-8444-555555555555";
+const LEGACY: &[u8] = br#"{"version":6,"entries":{
+"/work/a.jsonl":{"modified_ns":1,"len":42,"session":null}
+}}"#;
 
 fn command(home: &Path) -> Command {
     let mut cmd = Command::new(BIN);
@@ -55,7 +58,7 @@ fn replacement_is_private_and_only_removes_the_previous_default_after_success() 
     let path = index(home);
     let old = path.with_file_name("index.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&old, b"old").unwrap();
+    fs::write(&old, LEGACY).unwrap();
     fs::create_dir(&path).unwrap();
     assert!(!command(home)
         .arg("--list")
@@ -63,10 +66,10 @@ fn replacement_is_private_and_only_removes_the_previous_default_after_success() 
         .unwrap()
         .status
         .success());
-    assert_eq!(fs::read(&old).unwrap(), b"old");
+    assert_eq!(fs::read(&old).unwrap(), LEGACY);
     fs::remove_dir(&path).unwrap();
     let custom = home.join("cache");
-    fs::write(&custom, b"obsolete snapshot").unwrap();
+    fs::write(&custom, LEGACY).unwrap();
     run(command(home)
         .env("SESSION_FINDER_CACHE", &custom)
         .arg("--list"));
@@ -75,6 +78,62 @@ fn replacement_is_private_and_only_removes_the_previous_default_after_success() 
     run(command(home).arg("--list"));
     assert!(!old.exists());
     assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn unknown_files_survive_custom_rebuild_and_default_cleanup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let path = index(home);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = path.with_file_name("index.json");
+    for contents in [
+        "personal notes",
+        "[6,{}]",
+        r#"{"version":6,"entries":{"other":42}}"#,
+        r#"{"version":6,"entries":{},"extra":"notes"}"#,
+        r#"{"version":6,"entries":{}"#,
+        r#"{"version":99,"entries":{}}"#,
+    ] {
+        fs::write(&old, contents).unwrap();
+        for args in [&["--list"][..], &["--rebuild", "--list"]] {
+            let result = command(home)
+                .env("SESSION_FINDER_CACHE", &old)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert_eq!(fs::read_to_string(&old).unwrap(), contents);
+        }
+        run(command(home).args(["--rebuild", "--list"]));
+        assert_eq!(fs::read_to_string(&old).unwrap(), contents);
+    }
+}
+
+#[test]
+fn overlapping_codex_roots_keep_the_active_copy_on_cold_and_warm_loads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let file = rollout(home, "overlap", 1, "first");
+    let root = file.parent().unwrap();
+    let list = || {
+        run(command(home)
+            .env("SESSION_FINDER_CODEX_ARCHIVE_ROOT", root)
+            .arg("--list"))
+    };
+    let cold = list();
+    assert!(String::from_utf8_lossy(&cold.stdout).contains("\tCodex\t"));
+    let warm = list();
+    assert_eq!(warm.stdout, cold.stdout);
+    assert!(warm.stderr.is_empty());
+    rollout(home, "overlap", 2, "changed");
+    assert!(String::from_utf8_lossy(&list().stdout).contains("changed"));
+    let archived = run(command(home)
+        .env("SESSION_FINDER_CODEX_ROOT", home.join("missing"))
+        .env("SESSION_FINDER_CODEX_ARCHIVE_ROOT", root)
+        .arg("--list"));
+    assert!(String::from_utf8_lossy(&archived.stdout).contains("\tCodex*\t"));
+    assert!(String::from_utf8_lossy(&list().stdout).contains("\tCodex\t"));
 }
 
 #[test]
@@ -165,6 +224,9 @@ fn bad_metadata_and_unknown_versions_rebuild_but_unrelated_databases_are_protect
         "UPDATE entries SET metadata=X'FF'",
         "PRAGMA user_version=99",
         "DROP TABLE messages",
+        "ALTER TABLE entries RENAME COLUMN metadata TO old_metadata",
+        "ALTER TABLE messages RENAME COLUMN answer TO old_answer",
+        "ALTER TABLE entries ADD COLUMN required TEXT NOT NULL DEFAULT 'x'",
     ] {
         Connection::open(&path).unwrap().execute_batch(sql).unwrap();
         let output = run(command(home).arg("--list"));
