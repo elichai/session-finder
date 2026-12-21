@@ -6,7 +6,7 @@ use crate::{
     session_files::SessionFiles,
     vscode, MessageMode, Session, Source,
 };
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -105,7 +105,7 @@ impl History {
                 .filter_map(|(path, entry)| {
                     entry.session.map(|mut session| {
                         if session.source == Source::VsCode {
-                            workspaces.resolve_context(Path::new(&path), &mut session);
+                            workspaces.resolve_context(&path, &mut session);
                         }
                         session
                     })
@@ -136,14 +136,14 @@ impl History {
         if index.needs_rebuild() {
             eprintln!("Indexing local history; the first run may take a few seconds...");
         }
-        let mut next = HashMap::with_capacity(previous.len());
-        let mut pending = Vec::new();
-        let mut pending_paths = HashSet::new();
+        let mut next = Entries::with_capacity(previous.len());
+        // The number of changes is unknown and usually zero.
+        let mut pending = HashMap::new();
 
         self.discover_files(scope, |file| {
             // Use the index's path key. Active Codex roots precede archives.
-            let key = file.path.to_string_lossy();
-            if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
+            let key = file.path.as_path();
+            if next.contains_key(key) || pending.contains_key(key) {
                 return Ok(());
             }
             let (modified_ns, len) = match file.stamp {
@@ -151,29 +151,31 @@ impl History {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                 Err(error) => return Err(read_error(&file.path, error)),
             };
-            if previous.get(key.as_ref()).is_some_and(|entry| {
-                entry.modified_ns == modified_ns
+            if let Some((old_path, entry)) = previous.remove_entry(key) {
+                if entry.modified_ns == modified_ns
                     && entry.len == len
                     && entry
                         .session
                         .as_ref()
                         .is_none_or(|s| s.archived == file.archived)
-            }) {
-                let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
-                next.insert(key, entry);
-                return Ok(());
+                {
+                    next.insert(old_path, entry);
+                    return Ok(());
+                }
+                // A changed row must be deleted using its exact stored bytes.
+                previous.insert(old_path, entry);
             }
-            pending_paths.insert(key.into_owned());
-            pending.push(ChangedFile {
-                path: file.path,
-                modified_ns,
-                len,
-                parse: file.parse,
-                archived: file.archived,
-            });
+            pending.insert(
+                file.path,
+                ChangedFile {
+                    modified_ns,
+                    len,
+                    parse: file.parse,
+                    archived: file.archived,
+                },
+            );
             Ok(())
         })?;
-        drop(pending_paths);
         // Only stale or deleted rows remain in previous. Finish every
         // fallible source read before beginning the write transaction.
         let mut changed = Entries::with_capacity(pending.len());
@@ -198,6 +200,9 @@ impl History {
         }
         if !changed.is_empty() {
             eprintln!("Indexed {} changed session files.", changed.len());
+        }
+        if next.is_empty() {
+            return Ok((changed, messages));
         }
         next.extend(changed);
         Ok((next, messages))
@@ -324,7 +329,6 @@ fn start_scan<'s>(
 type FileParser = fn(&Path) -> io::Result<Option<Session>>;
 
 struct ChangedFile {
-    path: PathBuf,
     modified_ns: u128,
     len: u64,
     parse: FileParser,
@@ -339,12 +343,12 @@ fn read_error(path: &Path, error: io::Error) -> io::Error {
 }
 
 impl ChangedFile {
-    fn read(self, debug: bool) -> io::Result<Option<(String, CacheEntry)>> {
+    fn read(self, path: PathBuf, debug: bool) -> io::Result<Option<(PathBuf, CacheEntry)>> {
         let started = debug.then(Instant::now);
-        let mut session = match (self.parse)(&self.path) {
+        let mut session = match (self.parse)(&path) {
             Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_error(&self.path, error)),
+            Err(error) => return Err(read_error(&path, error)),
         };
         if let Some(session) = &mut session {
             session.archived = self.archived;
@@ -354,11 +358,11 @@ impl ChangedFile {
                 "parsed {} bytes in {:?}: {}",
                 self.len,
                 started.elapsed(),
-                self.path.display()
+                path.display()
             );
         }
         Ok(Some((
-            self.path.to_string_lossy().into_owned(),
+            path,
             CacheEntry {
                 modified_ns: self.modified_ns,
                 len: self.len,
@@ -369,13 +373,13 @@ impl ChangedFile {
 }
 
 fn parse_changed(
-    files: Vec<ChangedFile>,
+    files: HashMap<PathBuf, ChangedFile>,
     debug: bool,
-    entries: &mut HashMap<String, CacheEntry>,
+    entries: &mut Entries,
 ) -> io::Result<()> {
     if files.len() < 2 {
-        for file in files {
-            entries.extend(file.read(debug)?);
+        for (path, file) in files {
+            entries.extend(file.read(path, debug)?);
         }
         return Ok(());
     }
@@ -384,14 +388,13 @@ fn parse_changed(
     let cpus = thread::available_parallelism().map_or(1, usize::from);
     let workers = files.len().min(cpus).min(8);
 
-    // Pair each job with its own output slot. Only claiming the next job
-    // needs a lock, and the results stay in discovery order.
+    // Each job owns its output slot. Only claiming the next job needs a lock.
     let mut results = Vec::with_capacity(files.len());
     results.resize_with(files.len(), || Ok(None));
     let queue = Mutex::new(files.into_iter().zip(&mut results));
     let worker = || {
-        for (file, slot) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
-            *slot = file.read(debug);
+        for ((path, file), slot) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
+            *slot = file.read(path, debug);
         }
     };
 
@@ -428,7 +431,8 @@ fn merge_sessions(
     let mut merged: HashMap<(Source, String), Session> =
         HashMap::with_capacity(parts.size_hint().1.unwrap_or(0));
     for mut part in parts {
-        let key = (part.source, part.id.clone());
+        // The map owns the ID during merging. Put it back before sorting.
+        let key = (part.source, std::mem::take(&mut part.id));
         let existing = match merged.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(part);
@@ -458,15 +462,17 @@ fn merge_sessions(
             }
         }
     }
-    let mut sessions: Vec<_> = merged
-        .into_values()
-        .filter(|session| {
-            session.source != Source::VsCode
-                || session.cached_text_id.is_some()
-                || !session.search_text.is_empty()
-                || !session.assistant_text.is_empty()
-        })
-        .collect();
+    let mut sessions = Vec::with_capacity(merged.len());
+    for ((_, id), mut session) in merged {
+        if session.source != Source::VsCode
+            || session.cached_text_id.is_some()
+            || !session.search_text.is_empty()
+            || !session.assistant_text.is_empty()
+        {
+            session.id = id;
+            sessions.push(session);
+        }
+    }
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     Ok(sessions)
 }
@@ -519,26 +525,30 @@ mod tests {
 
     #[test]
     fn changed_files_skip_deletions_cache_empty_results_and_report_read_errors() {
-        let job = |name: &str, parse| ChangedFile {
-            path: name.into(),
-            modified_ns: 1,
-            len: 2,
-            parse,
-            archived: false,
+        let job = |name: &str, parse| {
+            (
+                PathBuf::from(name),
+                ChangedFile {
+                    modified_ns: 1,
+                    len: 2,
+                    parse,
+                    archived: false,
+                },
+            )
         };
-        let jobs = vec![
+        let jobs = HashMap::from([
             job("empty", |_| Ok(None)),
             job("deleted", |_| Err(io::ErrorKind::NotFound.into())),
-        ];
+        ]);
         let mut entries = HashMap::new();
         parse_changed(jobs, false, &mut entries).unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(entries["empty"].session.is_none());
+        assert!(entries[Path::new("empty")].session.is_none());
 
-        let jobs = vec![
+        let jobs = HashMap::from([
             job("empty", |_| Ok(None)),
             job("denied", |_| Err(io::ErrorKind::PermissionDenied.into())),
-        ];
+        ]);
         let error = parse_changed(jobs, false, &mut entries).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("denied"));
@@ -567,6 +577,7 @@ mod tests {
         for parts in [vec![empty.clone(), attached.clone()], vec![attached, empty]] {
             let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
             assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].id, "11111111-2222-4333-8444-555555555555");
             assert_eq!(resume_command(&merged[0]).unwrap(), "code '/work'");
         }
     }
@@ -601,6 +612,7 @@ mod tests {
         ];
         let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
         assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "same");
         assert_eq!(merged[0].cwd, PathBuf::from("/new"));
         assert!(merged[0].search_text.contains("earlier words"));
         assert!(merged[0].search_text.contains("later words"));

@@ -174,6 +174,7 @@ For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](
 - File discovery uses bounded queues and processes active Codex logs before archives, even when roots overlap. Up to eight workers parse new or changed logs. One transaction saves the changes and removes deleted files. If a source read fails, the previous index stays intact. Files deleted during a scan are skipped.
 - The picker searches full user and assistant text. List and resume commands skip cached message bodies and stop processing each live conversation once they find its first usable user prompt. Use `Ctrl-R` to refresh an open picker.
 - Session Finder rebuilds a missing index or a recognized database with incompatible table definitions or malformed metadata. Use `--rebuild` to reparse every file, including when the picker reports damaged message text. Full builds use a temporary database and atomic rename. A sibling `.lock` file coordinates concurrent refreshes.
+- The index stores source paths as raw Unix bytes so non-UTF-8 names stay distinct. The first run with this format automatically rebuilds older SQLite indexes from the original logs.
 - The cache contains unencrypted messages and stays on your machine. New cache directories use mode `0700` and files use `0600`. For `SESSION_FINDER_CACHE`, choose a missing or empty file, a Session Finder SQLite index or a version 6 JSON index. Session Finder leaves the default cache alone and refuses to replace unrecognized nonempty files even with `--rebuild`.
 
 ## Configuration
