@@ -142,6 +142,7 @@ fn parse_content(id: &str, bytes: &[u8], journal: bool) -> Option<Session> {
         ..Default::default()
     };
     let mut session = Session {
+        cached_text_id: None,
         source: Source::VsCode,
         id: id.to_owned(),
         cwd: snapshot

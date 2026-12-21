@@ -1,31 +1,22 @@
 //! File index maintenance, live database scans, and merging provider histories.
 
 use crate::{
-    claude, codex, copilot, cursor, opencode, session_files::SessionFiles, vscode, Session, Source,
+    cache::{CacheEntry, Entries, Index, Messages},
+    claude, codex, copilot, cursor, opencode,
+    session_files::SessionFiles,
+    vscode, Session, Source,
 };
-use serde::{Deserialize, Serialize};
-use std::collections::{hash_map::Entry, HashMap};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
-use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Instant, UNIX_EPOCH};
 
-const CACHE_VERSION: u8 = 6;
-
-#[derive(Deserialize, Serialize)]
-struct CacheEntry {
-    modified_ns: u128,
-    len: u64,
-    session: Option<Session>,
-}
-
-#[derive(Default, Deserialize, Serialize)]
-struct Cache {
-    version: u8,
-    entries: HashMap<String, CacheEntry>,
+pub(crate) struct Loaded {
+    pub sessions: Vec<Session>,
+    pub messages: Messages,
 }
 
 pub(crate) struct History {
@@ -37,6 +28,7 @@ pub(crate) struct History {
     cursor_db: PathBuf,
     opencode_db: PathBuf,
     cache_path: PathBuf,
+    default_cache: bool,
 }
 
 impl History {
@@ -47,6 +39,7 @@ impl History {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(default))
         };
+        let cache = std::env::var_os("SESSION_FINDER_CACHE");
         Ok(Self {
             claude_root: path("SESSION_FINDER_CLAUDE_ROOT", ".claude/projects"),
             codex_root: path("SESSION_FINDER_CODEX_ROOT", ".codex/sessions"),
@@ -70,14 +63,23 @@ impl History {
             ),
             opencode_db: opencode::database_path(&home)
                 .map_err(|_| "could not resolve OpenCode database path")?,
-            cache_path: path("SESSION_FINDER_CACHE", ".cache/session-finder/index.json"),
+            default_cache: cache.is_none(),
+            cache_path: cache
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".cache/session-finder/index.sqlite3")),
         })
     }
 
-    pub fn load(&self, rebuild: bool) -> io::Result<Vec<Session>> {
+    pub fn metadata(&self) -> io::Result<Vec<Session>> {
+        Ok(self.load(false, false)?.sessions)
+    }
+
+    pub fn load(&self, rebuild: bool, needs_text: bool) -> io::Result<Loaded> {
         let debug = std::env::var_os("SESSION_FINDER_DEBUG").is_some();
         let started = Instant::now();
-        let cache = self.refresh_index(rebuild, debug)?;
+        let (entries, messages) = self.refresh_index(rebuild, debug)?;
+        // List and resume commands need metadata only, even for split rollouts.
+        let messages = needs_text.then_some(messages);
         if debug {
             eprintln!("loaded file index in {:?}", started.elapsed());
         }
@@ -91,8 +93,8 @@ impl History {
         });
         let mut workspaces = vscode::Workspaces::default();
         let sessions = merge_sessions(
-            cache
-                .entries
+            messages.as_ref(),
+            entries
                 .into_iter()
                 .filter_map(|(path, entry)| {
                     entry.session.map(|mut session| {
@@ -104,7 +106,7 @@ impl History {
                 })
                 .chain(cursor_sessions)
                 .chain(opencode_sessions),
-        );
+        )?;
         if debug {
             eprintln!(
                 "loaded {} sessions in {:?}",
@@ -112,24 +114,28 @@ impl History {
                 started.elapsed()
             );
         }
-        Ok(sessions)
+        Ok(Loaded {
+            sessions,
+            messages: messages.unwrap_or_default(),
+        })
     }
 
-    fn refresh_index(&self, rebuild: bool, debug: bool) -> io::Result<Cache> {
-        let old = if rebuild {
-            Cache::default()
-        } else {
-            read_cache(&self.cache_path)
-        };
-        if old.version != CACHE_VERSION {
+    fn refresh_index(&self, rebuild: bool, debug: bool) -> io::Result<(Entries, Messages)> {
+        let (index, mut previous) = Index::open(&self.cache_path, rebuild)?;
+        if index.needs_rebuild() {
             eprintln!("Indexing local history; the first run may take a few seconds...");
         }
-        let mut previous = old.entries;
         let mut next = HashMap::with_capacity(previous.len());
         let mut pending = Vec::new();
+        let mut pending_paths = HashSet::new();
 
         for (files, parse, archived) in self.sources() {
             for path in files {
+                // Use the index's path key. Active Codex roots precede archives.
+                let key = path.to_string_lossy();
+                if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
+                    continue;
+                }
                 let meta = match fs::metadata(&path) {
                     Ok(meta) => meta,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -140,14 +146,20 @@ impl History {
                     .ok()
                     .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |time| time.as_nanos());
-                let key = path.to_string_lossy();
                 let len = meta.len();
-                if let Some((key, entry)) = previous.remove_entry(key.as_ref()) {
-                    if entry.modified_ns == modified_ns && entry.len == len {
-                        next.insert(key, entry);
-                        continue;
-                    }
+                if previous.get(key.as_ref()).is_some_and(|entry| {
+                    entry.modified_ns == modified_ns
+                        && entry.len == len
+                        && entry
+                            .session
+                            .as_ref()
+                            .is_none_or(|s| s.archived == archived)
+                }) {
+                    let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
+                    next.insert(key, entry);
+                    continue;
                 }
+                pending_paths.insert(key.into_owned());
                 pending.push(ChangedFile {
                     path,
                     modified_ns,
@@ -157,25 +169,34 @@ impl History {
                 });
             }
         }
-        let changed = pending.len();
-        // Finish every fallible read before replacing the previous index.
-        parse_changed(pending, debug, &mut next)?;
-        let removed = !previous.is_empty();
-        let cache = Cache {
-            version: CACHE_VERSION,
-            entries: next,
-        };
-        if changed > 0 || removed || old.version != CACHE_VERSION {
-            let write_started = Instant::now();
-            write_cache(&self.cache_path, &cache)?;
-            if debug {
-                eprintln!("wrote cache in {:?}", write_started.elapsed());
-            }
-            if changed > 0 {
-                eprintln!("Indexed {changed} changed session files.");
+        drop(pending_paths);
+        // Only stale or deleted rows remain in previous. Finish every
+        // fallible source read before beginning the write transaction.
+        let mut changed = Entries::with_capacity(pending.len());
+        parse_changed(pending, debug, &mut changed)?;
+        let replacing = index.needs_rebuild();
+        let dirty = replacing || !previous.is_empty() || !changed.is_empty();
+        let started = Instant::now();
+        let messages = index.finish(&previous, &changed)?;
+        if replacing && self.default_cache {
+            // Only retire the old default after publishing the replacement.
+            let old = self.cache_path.with_file_name("index.json");
+            if crate::cache::is_legacy_index(&old) {
+                if let Err(e) = fs::remove_file(&old) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        eprintln!("Could not remove old index {}: {e}", old.display());
+                    }
+                }
             }
         }
-        Ok(cache)
+        if debug && dirty {
+            eprintln!("wrote cache in {:?}", started.elapsed());
+        }
+        if !changed.is_empty() {
+            eprintln!("Indexed {} changed session files.", changed.len());
+        }
+        next.extend(changed);
+        Ok((next, messages))
     }
 
     fn sources(&self) -> impl Iterator<Item = (SessionFiles, FileParser, bool)> + '_ {
@@ -312,7 +333,10 @@ fn vscode_priority(session: &Session) -> (vscode::StorageFormat, i64, Option<&Pa
     )
 }
 
-fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
+fn merge_sessions(
+    messages: Option<&Messages>,
+    parts: impl IntoIterator<Item = Session>,
+) -> io::Result<Vec<Session>> {
     let parts = parts.into_iter();
     let mut merged: HashMap<(Source, String), Session> =
         HashMap::with_capacity(parts.size_hint().1.unwrap_or(0));
@@ -335,6 +359,9 @@ fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
             std::mem::swap(existing, &mut part);
         }
         existing.archived &= part.archived;
+        let Some(messages) = messages else { continue };
+        messages.materialize(existing)?;
+        messages.materialize(&mut part)?;
         for (dst, src) in [
             (&mut existing.search_text, &part.search_text),
             (&mut existing.assistant_text, &part.assistant_text),
@@ -348,87 +375,13 @@ fn merge_sessions(parts: impl IntoIterator<Item = Session>) -> Vec<Session> {
         .into_values()
         .filter(|session| {
             session.source != Source::VsCode
+                || session.cached_text_id.is_some()
                 || !session.search_text.is_empty()
                 || !session.assistant_text.is_empty()
         })
         .collect();
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
-    sessions
-}
-
-// Keep the same JSON object as previous releases. A line boundary before
-// each entry lets us decode one file at a time without buffering the whole index.
-fn cache_header() -> String {
-    format!("{{\"version\":{CACHE_VERSION},\"entries\":{{\n")
-}
-
-fn read_cache(path: &Path) -> Cache {
-    fs::File::open(path)
-        .ok()
-        .and_then(|file| decode_cache(io::BufReader::with_capacity(128 * 1024, file)))
-        .unwrap_or_default()
-}
-
-fn decode_cache(reader: impl io::BufRead) -> Option<Cache> {
-    let mut lines = crate::json_lines::JsonLines::new(reader);
-    let header = lines.next_line().ok()??;
-    if header != cache_header().as_bytes() {
-        // Older releases wrote the entire object on one line.
-        let cache: Cache = serde_json::from_slice(header).ok()?;
-        return (cache.version == CACHE_VERSION && lines.next_line().ok()?.is_none())
-            .then_some(cache);
-    }
-    let mut entries = HashMap::new();
-    loop {
-        let line = lines.next_line().ok()??;
-        if line == b"}}" {
-            return Some(Cache {
-                version: CACHE_VERSION,
-                entries,
-            });
-        }
-        let line = if entries.is_empty() {
-            line
-        } else {
-            line.strip_prefix(b",")?
-        };
-        // Let serde handle quoted paths, including escapes and embedded colons.
-        let mut key = serde_json::Deserializer::from_slice(line).into_iter::<String>();
-        let path = key.next()?.ok()?;
-        let value = line[key.byte_offset()..].strip_prefix(b":")?;
-        entries.insert(path, serde_json::from_slice(value).ok()?);
-    }
-}
-
-fn write_cache(path: &Path, cache: &Cache) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("cache path has no parent"))?;
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(parent)?;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".index-")
-        .tempfile_in(parent)?;
-    {
-        let mut writer = BufWriter::with_capacity(128 * 1024, tmp.as_file_mut());
-        writer.write_all(cache_header().as_bytes())?;
-        for (index, (path, entry)) in cache.entries.iter().enumerate() {
-            if index > 0 {
-                writer.write_all(b",")?;
-            }
-            serde_json::to_writer(&mut writer, path)?;
-            writer.write_all(b":")?;
-            serde_json::to_writer(&mut writer, entry)?;
-            writer.write_all(b"\n")?;
-        }
-        writer.write_all(b"}}")?;
-        writer.flush()?;
-    }
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    Ok(sessions)
 }
 
 #[cfg(test)]
@@ -466,6 +419,7 @@ mod tests {
     #[test]
     fn migrated_vscode_copies_keep_the_known_workspace_in_either_order() {
         let empty = Session {
+            cached_text_id: None,
             source: Source::VsCode,
             id: "11111111-2222-4333-8444-555555555555".into(),
             cwd: PathBuf::new(),
@@ -483,7 +437,7 @@ mod tests {
         attached.cwd = "/work".into();
         attached.vscode.as_mut().unwrap().target = Some("/work".into());
         for parts in [vec![empty.clone(), attached.clone()], vec![attached, empty]] {
-            let merged = merge_sessions(parts);
+            let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
             assert_eq!(merged.len(), 1);
             assert_eq!(resume_command(&merged[0]).unwrap(), "code '/work'");
         }
@@ -493,6 +447,7 @@ mod tests {
     fn resumed_rollouts_form_one_searchable_session() {
         let parts = vec![
             Session {
+                cached_text_id: None,
                 source: Source::Codex,
                 id: "same".into(),
                 cwd: "/old".into(),
@@ -504,6 +459,7 @@ mod tests {
                 vscode: None,
             },
             Session {
+                cached_text_id: None,
                 source: Source::Codex,
                 id: "same".into(),
                 cwd: "/new".into(),
@@ -515,108 +471,12 @@ mod tests {
                 vscode: None,
             },
         ];
-        let merged = merge_sessions(parts);
+        let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].cwd, PathBuf::from("/new"));
         assert!(merged[0].search_text.contains("earlier words"));
         assert!(merged[0].search_text.contains("later words"));
         assert!(merged[0].assistant_text.contains("earlier answer"));
         assert!(merged[0].assistant_text.contains("later answer"));
-    }
-
-    #[test]
-    fn cache_writes_round_trip_and_replace_with_private_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("private");
-        let path = root.join("index.json");
-        let mut cache = Cache {
-            version: CACHE_VERSION,
-            entries: HashMap::from([(
-                "/fixture.jsonl".into(),
-                CacheEntry {
-                    modified_ns: 1_234_567_890_123_456_789,
-                    len: 42,
-                    session: Some(Session {
-                        source: Source::Claude,
-                        id: "session-id".into(),
-                        cwd: "/tmp/α\\work".into(),
-                        updated: 123,
-                        search_text: "quoted \"message\"\nnext line".into(),
-                        assistant_text: "answer\tβ".into(),
-                        preview: "quoted \"message\"".into(),
-                        archived: true,
-                        vscode: None,
-                    }),
-                },
-            )]),
-        };
-        write_cache(&path, &cache).unwrap();
-        let loaded = read_cache(&path);
-        assert_eq!(loaded.version, CACHE_VERSION);
-        let entry = &loaded.entries["/fixture.jsonl"];
-        assert_eq!(entry.modified_ns, 1_234_567_890_123_456_789);
-        assert_eq!(entry.len, 42);
-        let session = entry.session.as_ref().unwrap();
-        assert_eq!(session.cwd, Path::new("/tmp/α\\work"));
-        assert_eq!(session.search_text, "quoted \"message\"\nnext line");
-        assert_eq!(session.assistant_text, "answer\tβ");
-        assert!(session.archived);
-        assert_eq!(
-            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
-            0o700
-        );
-
-        cache.entries.clear();
-        write_cache(&path, &cache).unwrap();
-        assert!(read_cache(&path).entries.is_empty());
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn streaming_cache_is_compatible_in_both_directions_and_rejects_partial_reads() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index.json");
-        let mut cache = Cache {
-            version: CACHE_VERSION,
-            entries: HashMap::new(),
-        };
-        for key in ["/one", "/path:with\n\"quotes\"\\and café"] {
-            cache.entries.insert(
-                key.into(),
-                CacheEntry {
-                    modified_ns: 1,
-                    len: 2,
-                    session: None,
-                },
-            );
-        }
-        let legacy = serde_json::to_vec(&cache).unwrap();
-        assert_eq!(decode_cache(legacy.as_slice()).unwrap().entries.len(), 2);
-        write_cache(&path, &cache).unwrap();
-        let bytes = fs::read(path).unwrap();
-        let parsed: Cache = serde_json::from_slice(&bytes).unwrap();
-        let streamed = decode_cache(bytes.as_slice()).unwrap();
-        for key in cache.entries.keys() {
-            assert!(parsed.entries.contains_key(key));
-            assert!(streamed.entries.contains_key(key));
-        }
-        for end in 0..bytes.len() {
-            assert!(decode_cache(&bytes[..end]).is_none());
-        }
-        assert!(decode_cache(crate::json_lines::reader_failing_after(&bytes)).is_none());
-    }
-
-    #[test]
-    fn rejects_old_cache_after_parser_policy_changes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index.json");
-        fs::write(&path, r#"{"version":4,"entries":{}}"#).unwrap();
-        assert_eq!(read_cache(&path).version, 0);
     }
 }

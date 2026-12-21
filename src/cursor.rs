@@ -166,6 +166,7 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
             return Ok(None);
         };
         let mut session = Session {
+            cached_text_id: None,
             source: Source::Cursor,
             id,
             cwd,

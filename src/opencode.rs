@@ -196,6 +196,7 @@ fn scan_schema(
             None
         };
         let mut session = Session {
+            cached_text_id: None,
             source: Source::OpenCode,
             id,
             cwd: directory.into(),

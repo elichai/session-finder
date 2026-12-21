@@ -177,6 +177,7 @@ fn parse_reader(reader: impl BufRead, modified: i64) -> io::Result<Option<Sessio
         return Ok(None);
     };
     Ok(Some(Session {
+        cached_text_id: None,
         source: Source::Codex,
         id,
         cwd,
