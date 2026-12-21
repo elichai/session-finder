@@ -12,8 +12,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"SFIX");
-// Bump when the schema or provider parsing policy changes.
-const VERSION: i32 = 2;
+// Bump for incompatible changes to a released schema or parsing policy.
+const VERSION: i32 = 1;
 
 // Use the same DDL for creation and validation. SQLite stores CREATE TABLE
 // without the final semicolon. Even a formatting change can cause a rebuild.

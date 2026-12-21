@@ -223,7 +223,6 @@ fn bad_metadata_and_unknown_versions_rebuild_but_unrelated_databases_are_protect
     let path = index(home);
     for sql in [
         "UPDATE entries SET metadata=X'FF'",
-        "PRAGMA user_version=1",
         "UPDATE entries SET path=CAST(path AS TEXT)",
         "PRAGMA user_version=99",
         "DROP TABLE messages",
