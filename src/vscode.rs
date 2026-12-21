@@ -3,6 +3,7 @@
 use crate::{copilot, file_modified_secs, is_uuid, session_files::SessionFiles, Session, Source};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs,
     io::{self, BufReader},
@@ -116,44 +117,33 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     )
 }
 
-/// Resolve `workspace.json` metadata after loading cached text so workspace changes take effect immediately.
-pub fn resolve_context(path: &Path, session: &mut Session) {
-    let storage = match path
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-    {
-        Some("chatSessions") => path.ancestors().nth(2),
-        Some("transcripts") => path.ancestors().nth(3),
-        _ => None,
-    };
-    let context = session.vscode.get_or_insert_with(Context::default);
-    context.editor = if path.components().any(|part| {
-        matches!(
-            part.as_os_str().to_str(),
-            Some("Code - Insiders" | ".vscode-server-insiders")
-        )
-    }) {
-        Editor::Insiders
-    } else {
-        Editor::Code
-    };
-    let workspace = storage
-        .and_then(|storage| fs::read(storage.join("workspace.json")).ok())
-        .and_then(|text| serde_json::from_slice::<Workspace>(&text).ok());
-    let folder = workspace
-        .as_ref()
-        .and_then(|workspace| workspace.folder.as_deref())
-        .and_then(file_uri_path);
-    context.target = workspace
-        .as_ref()
-        .and_then(|workspace| workspace.workspace.as_deref())
-        .and_then(file_uri_path)
-        .or_else(|| folder.clone());
-    // Canonicalize so a symlinked desktop path (e.g. `~/.config/Code/User`) is still recognized.
-    context.remote_storage = storage
-        .and_then(|storage| fs::canonicalize(storage).ok())
-        .filter(|storage| {
+/// Read each workspace once per load, including missing metadata on Remote-SSH.
+#[derive(Default)]
+pub struct Workspaces(HashMap<PathBuf, WorkspaceInfo>);
+
+#[derive(Default)]
+struct WorkspaceInfo {
+    folder: Option<PathBuf>,
+    target: Option<PathBuf>,
+    remote_storage: Option<PathBuf>,
+}
+
+impl WorkspaceInfo {
+    fn read(storage: &Path) -> Self {
+        let workspace = fs::read(storage.join("workspace.json"))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Workspace>(&text).ok());
+        let folder = workspace
+            .as_ref()
+            .and_then(|w| w.folder.as_deref())
+            .and_then(file_uri_path);
+        let target = workspace
+            .as_ref()
+            .and_then(|w| w.workspace.as_deref())
+            .and_then(file_uri_path)
+            .or_else(|| folder.clone());
+        // Resolve symlinked desktop storage before looking for server components.
+        let remote_storage = fs::canonicalize(storage).ok().filter(|storage| {
             storage.components().any(|part| {
                 matches!(
                     part.as_os_str().to_str(),
@@ -161,15 +151,52 @@ pub fn resolve_context(path: &Path, session: &mut Session) {
                 )
             })
         });
-    // A working-directory fallback does not identify the store owning a native chat.
-    context.storage = storage
-        .filter(|_| context.target.is_some())
-        .map(Path::to_path_buf);
-    if session.cwd.as_os_str().is_empty() {
-        session.cwd = folder.unwrap_or_default();
+        Self {
+            folder,
+            target,
+            remote_storage,
+        }
     }
-    if context.target.is_none() && !session.cwd.as_os_str().is_empty() {
-        context.target = Some(session.cwd.clone());
+}
+
+impl Workspaces {
+    pub fn resolve_context(&mut self, path: &Path, session: &mut Session) {
+        let storage = match path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+        {
+            Some("chatSessions") => path.ancestors().nth(2),
+            Some("transcripts") => path.ancestors().nth(3),
+            _ => None,
+        };
+        let context = session.vscode.get_or_insert_with(Context::default);
+        context.editor = if path.components().any(|part| {
+            matches!(
+                part.as_os_str().to_str(),
+                Some("Code - Insiders" | ".vscode-server-insiders")
+            )
+        }) {
+            Editor::Insiders
+        } else {
+            Editor::Code
+        };
+        if let Some(storage) = storage {
+            let info = self
+                .0
+                .entry(storage.to_owned())
+                .or_insert_with(|| WorkspaceInfo::read(storage));
+            context.remote_storage.clone_from(&info.remote_storage);
+            context.target.clone_from(&info.target);
+            // A working-directory fallback does not identify the store owning a native chat.
+            context.storage = info.target.as_ref().map(|_| storage.to_owned());
+            if session.cwd.as_os_str().is_empty() {
+                session.cwd = info.folder.clone().unwrap_or_default();
+            }
+        }
+        if context.target.is_none() && !session.cwd.as_os_str().is_empty() {
+            context.target = Some(session.cwd.clone());
+        }
     }
 }
 
@@ -206,7 +233,7 @@ pub(crate) fn file_uri_path(uri: &str) -> Option<PathBuf> {
     while index < encoded.len() {
         if encoded[index] == b'%' {
             let hex = encoded.get(index + 1..index + 3)?;
-            if !hex.iter().all(u8::is_ascii_hexdigit) {
+            if !crate::valid_bytes(hex, |b| b.is_ascii_hexdigit()) {
                 return None;
             }
             index += 3;

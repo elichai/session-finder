@@ -65,7 +65,7 @@ impl<'a> Target<'a> {
             let text = path
                 .to_str()
                 .ok_or("VS Code opening requires UTF-8 paths")?;
-            if !path.is_absolute() || text.chars().any(char::is_control) {
+            if !path.is_absolute() || crate::has_control(text) {
                 return Err("VS Code opening requires absolute paths without control characters");
             }
         }

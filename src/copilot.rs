@@ -64,7 +64,7 @@ pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
     else {
         return Ok(None);
     };
-    if id.is_empty() || id.chars().any(char::is_control) {
+    if id.is_empty() || crate::has_control(id) {
         return Ok(None);
     }
     let modified = file_modified_secs(path)?;

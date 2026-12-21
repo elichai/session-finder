@@ -46,9 +46,9 @@ fn resolve_database_path(
 pub(crate) fn is_session_id(id: &str) -> bool {
     id.strip_prefix("ses_").is_some_and(|suffix| {
         !suffix.is_empty()
-            && suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            && crate::valid_bytes(suffix.as_bytes(), |byte| {
+                byte.is_ascii_alphanumeric() | matches!(byte, b'_' | b'-')
+            })
     })
 }
 
@@ -178,7 +178,7 @@ fn scan_schema(
         let directory: String = row.get(1)?;
         if !is_session_id(&id)
             || !Path::new(&directory).is_absolute()
-            || directory.chars().any(char::is_control)
+            || crate::has_control(&directory)
         {
             return Ok(None);
         }
@@ -216,8 +216,8 @@ fn scan_schema(
         if session.preview.is_empty() {
             return Ok(None);
         }
-        if let Some(title) = row.get::<_, Option<String>>(4)? {
-            session.push_search_text(&title);
+        if let Some(title) = row.get_ref(4)?.as_str_or_null()? {
+            session.push_search_text(title);
         }
         Ok(Some(session))
     })?;
@@ -242,12 +242,11 @@ fn read_messages(
         if message.synthetic || message.ignored {
             continue;
         }
-        let kind = if v2 {
-            row.get::<_, Option<String>>(1)?
-        } else {
-            None
-        };
-        let role = kind.as_deref().or(message.role.as_deref());
+        // The v1 query selects NULL here because the role lives in the message JSON.
+        let role = row
+            .get_ref(1)?
+            .as_str_or_null()?
+            .or(message.role.as_deref());
         let assistant = match role {
             Some("user") => false,
             Some("assistant") if !message.summary.is_some_and(|value| value.get() == "true") => {
@@ -257,7 +256,7 @@ fn read_messages(
         };
         if !v2 || assistant {
             if let Some(parts) = parts.as_deref_mut() {
-                let id: String = row.get(0)?;
+                let id = row.get_ref(0)?.as_str()?;
                 let mut parts = parts.query((&session.id, id))?;
                 while let Some(part) = parts.next()? {
                     if let Ok(bytes) = part.get_ref(0)?.as_bytes() {

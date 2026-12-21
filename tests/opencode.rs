@@ -115,6 +115,8 @@ impl Fixture {
     }
 }
 
+// The open crate uses /usr/bin/open on macOS, which cannot be stubbed via PATH.
+#[cfg(target_os = "linux")]
 #[test]
 fn desktop_opens_selected_id_even_when_a_newer_session_has_the_same_title_and_cwd() {
     let fixture = Fixture::new("desktop");
@@ -122,17 +124,17 @@ fn desktop_opens_selected_id_even_when_a_newer_session_has_the_same_title_and_cw
         "INSERT INTO session_v2 SELECT 'ses_newer',NULL,directory,title,1000,20000,NULL,NULL FROM session_v2;
          INSERT INTO session_message VALUES ('msg_other','ses_newer','user',1,1000,2000,'{\"text\":\"find the café bug\"}');",
     ).unwrap();
-    let launcher = fixture.root.join("bin").join(if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    });
+    let opened = fixture.command().args(["--open", ID]).output().unwrap();
+    assert!(!opened.status.success());
+    assert!(String::from_utf8_lossy(&opened.stderr).contains("OpenCode"));
+
+    let launcher = fixture.root.join("bin/xdg-open");
     fs::write(
         &launcher,
         "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$HOME/launch-log\"\nexit \"${LAUNCH_STATUS:-0}\"\n",
     )
     .unwrap();
-    fs::set_permissions(launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
 
     let picker = fixture.root.join("bin/fzf");
     fs::write(
@@ -159,6 +161,12 @@ fn desktop_opens_selected_id_even_when_a_newer_session_has_the_same_title_and_cw
         .unwrap();
     assert!(!failed.status.success());
     assert!(String::from_utf8_lossy(&failed.stderr).contains("OpenCode"));
+
+    fs::rename(launcher, fixture.root.join("bin/gio")).unwrap();
+    assert!(fixture.run(&["--open", ID]).contains(ID));
+    assert!(fs::read_to_string(fixture.root.join("launch-log"))
+        .unwrap()
+        .ends_with(&format!("open\nopencode://session/{ID}\n")));
 }
 
 fn success(output: Output) -> String {
@@ -209,10 +217,6 @@ fn opencode_search_resume_and_live_wal_updates_work_without_the_cli_installed() 
             fixture.db.display()
         )
     );
-    let opened = fixture.command().args(["--open", ID]).output().unwrap();
-    assert!(!opened.status.success());
-    assert!(String::from_utf8_lossy(&opened.stderr).contains("OpenCode"));
-
     fixture
         .writer
         .execute(

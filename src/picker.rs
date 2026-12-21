@@ -37,23 +37,50 @@ pub fn identity(session: &Session) -> String {
 pub fn write_rows(sessions: &[Session], output: &mut impl Write) -> io::Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let now = now_secs();
+    // Reuse the allocation and send each row in one write, including to fzf's pipe.
+    let mut row = Vec::new();
     for session in sessions {
-        writeln!(
-            output,
-            "{}\t{:>8}  {:<9}  {:<28}\t{:<60}\t{}\t{}\t{}\t{}\t{}",
+        row.clear();
+        write!(
+            row,
+            "{}\t{:>8}  {:<9}  {:<28}\t{:<60}",
             identity(session),
             age(session.updated, now),
             display_source(session),
             display_cwd(&session.cwd, home.as_deref()),
             clean(&session.preview, 60),
-            clean(&session.search_text, usize::MAX),
-            clean(&session.cwd.to_string_lossy(), usize::MAX),
-            clean(&session.id, usize::MAX),
-            clean(&session.assistant_text, usize::MAX),
-            clean(&crate::vscode::details(session), usize::MAX)
         )?;
+        for field in [
+            &session.search_text[..],
+            &session.cwd.to_string_lossy(),
+            &session.id,
+            &session.assistant_text,
+            &crate::vscode::details(session),
+        ] {
+            row.push(b'\t');
+            append_field(&mut row, field);
+        }
+        row.push(b'\n');
+        output.write_all(&row)?;
     }
     Ok(())
+}
+
+fn append_field(row: &mut Vec<u8>, field: &str) {
+    let text = field.trim_matches(|c: char| c.is_whitespace() || c.is_control());
+    // ASCII controls are single bytes in UTF-8. Fall back to char replacement
+    // for C1 controls (U+0080..U+009F), which all start with 0xC2.
+    if text.as_bytes().contains(&0xc2) {
+        row.extend_from_slice(text.replace(char::is_control, " ").as_bytes());
+    } else {
+        let start = row.len();
+        row.extend_from_slice(text.as_bytes());
+        for byte in &mut row[start..] {
+            if byte.is_ascii_control() {
+                *byte = b' ';
+            }
+        }
+    }
 }
 
 fn command(fuzzy: bool) -> io::Result<Command> {
@@ -135,7 +162,7 @@ fn selection(status: ExitStatus, output: &[u8]) -> io::Result<Option<(String, Se
     let valid = key
         .split_once(':')
         .is_some_and(|(source, id)| match source {
-            "Copilot" => !id.is_empty() && !id.chars().any(char::is_control),
+            "Copilot" => !id.is_empty() && !crate::has_control(id),
             "OpenCode" => crate::opencode::is_session_id(id),
             "Claude" | "Codex" | "Cursor" | "VSCode" => is_uuid(id),
             _ => false,
@@ -323,6 +350,23 @@ fn preview(row: &str, query: &str, fuzzy: bool, assistant: bool) -> io::Result<S
 mod tests {
     use super::*;
     use std::os::unix::process::ExitStatusExt;
+
+    #[test]
+    fn row_fields_preserve_unicode_and_replace_all_control_characters() {
+        for text in [
+            "  opening\nfollow-up\tquestion\r\n",
+            "α\x1b[31m café\0文\u{2003}",
+            "a\u{80}b\u{9f}c\u{a0}d",
+            "\t\x7f\r",
+        ] {
+            let mut row = b"prefix\t".to_vec();
+            append_field(&mut row, text);
+            assert_eq!(
+                String::from_utf8(row).unwrap(),
+                format!("prefix\t{}", clean(text, usize::MAX))
+            );
+        }
+    }
 
     #[test]
     fn opencode_selections_accept_native_ids_and_explain_terminal_resume() {
