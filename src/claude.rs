@@ -66,6 +66,7 @@ fn parse_reader(path: &Path, reader: impl BufRead) -> io::Result<Option<Session>
         return Ok(None);
     };
     let mut session = Session {
+        cached_text_id: None,
         source: Source::Claude,
         id: id.to_string_lossy().into_owned(),
         cwd: PathBuf::new(),

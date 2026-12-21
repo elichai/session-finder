@@ -1,4 +1,5 @@
 mod args;
+mod cache;
 mod claude;
 mod codex;
 mod copilot;
@@ -76,12 +77,15 @@ pub struct Session {
     pub id: String,
     pub cwd: PathBuf,
     pub updated: i64,
+    // Message bodies live in a separate table and never enter metadata JSON.
+    #[serde(skip)]
+    cached_text_id: Option<i64>,
+    #[serde(skip)]
     pub search_text: String,
+    #[serde(skip)]
     pub assistant_text: String,
     pub preview: String,
-    #[serde(default)]
     pub archived: bool,
-    #[serde(default)]
     pub vscode: Option<vscode::Context>,
 }
 
@@ -253,14 +257,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let history = History::from_env()?;
-    let sessions = history.load(args.rebuild)?;
+    let needs_text = matches!(args.action, Action::Pick | Action::PickerRows);
+    let loaded = history.load(args.rebuild, needs_text)?;
+    let sessions = &loaded.sessions;
     match &args.action {
         Action::PickerRows => {
-            picker::write_rows(&sessions, &mut io::stdout().lock())?;
+            picker::write_rows(&loaded, &mut io::stdout().lock())?;
             return Ok(());
         }
         Action::List => {
-            for session in &sessions {
+            for session in sessions {
                 println!(
                     "{}\t{}\t{}\t{}\t{}",
                     session.updated,
@@ -273,7 +279,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         Action::Print(id) | Action::Open(id) => {
-            let session = find_unique_session(&sessions, id)?;
+            let session = find_unique_session(sessions, id)?;
             if matches!(args.action, Action::Open(_)) {
                 return open_gui(session);
             }
@@ -291,12 +297,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .into(),
         );
     }
-    let Some((selected, action)) = picker::choose(&sessions, args.fuzzy)? else {
+    let Some((selected, action)) = picker::choose(loaded, args.fuzzy)? else {
         return Ok(());
     };
-    drop(sessions);
+
     // Refresh runs in a picker child, so resolve its stable identity against fresh history.
-    let sessions = history.load(false)?;
+    let sessions = history.metadata()?;
     let session = sessions
         .iter()
         .find(|session| matches_identity(session, &selected))
@@ -636,6 +642,7 @@ mod tests {
     #[test]
     fn resume_command_quotes_untrusted_cwd() {
         let session = Session {
+            cached_text_id: None,
             source: Source::Claude,
             id: "abc".into(),
             cwd: PathBuf::from("/tmp/O'Brien; echo bad"),
@@ -655,6 +662,7 @@ mod tests {
     #[test]
     fn archived_codex_resumes_by_id() {
         let session = Session {
+            cached_text_id: None,
             source: Source::Codex,
             id: "abc".into(),
             cwd: "/work".into(),
@@ -674,6 +682,7 @@ mod tests {
     #[test]
     fn gui_commands_target_exact_sessions_without_a_shell() {
         let mut session = Session {
+            cached_text_id: None,
             source: Source::Codex,
             id: "019c675d-0e41-7f71-925f-1ccc0da0f692".into(),
             cwd: "/work".into(),

@@ -168,17 +168,17 @@ For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](
 
 ## Index, caching, and privacy
 
-- File-based history (Claude, Codex, Copilot CLI, VS Code) is cached at `~/.cache/session-finder/index.json` on both macOS and Linux. New writes put each file entry on a separate line so startup can read the index incrementally. Existing single-line caches still work and switch to this layout on the next update.
-- Each entry tracks file size and modification time. Subsequent runs drop deleted files and parse only new or changed files, using up to eight workers. `--rebuild` forces a full reparse. Missing, invalid, or incompatible caches rebuild automatically.
-- Cursor and OpenCode SQLite databases are not written to the JSON cache; an open panel keeps its snapshot until `Ctrl-R` refreshes it.
-- If reading a Claude, Codex, Copilot, or VS Code file fails, loading stops with an error and leaves the existing cache untouched (files deleted mid-scan are skipped). Missing Cursor or OpenCode databases are ignored; database errors print a warning while other providers remain searchable.
-- The cache stores user and assistant text in plain text locally and is never uploaded. New cache directories are created with mode `0700`, cache files with mode `0600`, and updates write to a temporary file before atomic rename.
+- Claude, Codex, Copilot CLI and VS Code use a private SQLite index at `~/.cache/session-finder/index.sqlite3` on macOS and Linux. The first run builds it from the original logs. After saving it successfully, Session Finder deletes the old default `index.json`.
+- Each run checks file sizes and modification times. Up to eight workers parse new or changed logs. A transaction saves just the changed entries and removes deleted files. If a source read fails, the previous index stays intact. Files deleted during a scan are skipped.
+- The picker loads metadata first and reads user and assistant text as it prepares results. List and resume commands skip cached message bodies. Cursor and OpenCode are read directly from their own databases. Use `Ctrl-R` to refresh an open picker.
+- Missing, incompatible or malformed metadata triggers a fresh index. Use `--rebuild` to reparse every file, including when the picker reports damaged message text. Full builds use a temporary database and atomic rename. A sibling `.lock` file coordinates concurrent refreshes.
+- The cache contains unencrypted messages and stays on your machine. New cache directories use mode `0700` and files use `0600`. Reserve any custom cache path for Session Finder. A custom index is replaced in place of the old file, and the default cache is left alone.
 
 ## Configuration
 
 | Variable | Effect |
 | --- | --- |
-| `SESSION_FINDER_CACHE` | Override the JSON cache file path (default `~/.cache/session-finder/index.json`). |
+| `SESSION_FINDER_CACHE` | Override the SQLite index path (default `~/.cache/session-finder/index.sqlite3`). |
 | `SESSION_FINDER_CLAUDE_ROOT` | Override Claude projects directory (default `~/.claude/projects`). |
 | `SESSION_FINDER_CODEX_ROOT` | Override Codex sessions directory (default `~/.codex/sessions`). |
 | `SESSION_FINDER_CODEX_ARCHIVE_ROOT` | Override archived Codex sessions directory (default `~/.codex/archived_sessions`). |

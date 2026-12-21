@@ -85,6 +85,7 @@ pub(crate) fn parse_events(
     modified: i64,
 ) -> io::Result<Option<Session>> {
     let mut session = Session {
+        cached_text_id: None,
         source,
         id: id.to_owned(),
         cwd: PathBuf::new(),

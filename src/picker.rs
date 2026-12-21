@@ -1,5 +1,6 @@
 //! Interactive `fzf` picker launcher, row formatter, and match-highlighting preview.
 
+use crate::history::Loaded;
 use crate::{
     age, clean, display_cwd, display_source, is_uuid, now_secs, shell_quote, source_name,
     SelectionAction, Session,
@@ -34,12 +35,12 @@ pub fn identity(session: &Session) -> String {
     format!("{}:{}", source_name(session.source), session.id)
 }
 
-pub fn write_rows(sessions: &[Session], output: &mut impl Write) -> io::Result<()> {
+pub fn write_rows(loaded: &Loaded, output: &mut impl Write) -> io::Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let now = now_secs();
     // Reuse the allocation and send each row in one write, including to fzf's pipe.
     let mut row = Vec::new();
-    for session in sessions {
+    for session in &loaded.sessions {
         row.clear();
         write!(
             row,
@@ -50,16 +51,18 @@ pub fn write_rows(sessions: &[Session], output: &mut impl Write) -> io::Result<(
             display_cwd(&session.cwd, home.as_deref()),
             clean(&session.preview, 60),
         )?;
-        for field in [
-            &session.search_text[..],
-            &session.cwd.to_string_lossy(),
-            &session.id,
-            &session.assistant_text,
-            &crate::vscode::details(session),
-        ] {
-            row.push(b'\t');
-            append_field(&mut row, field);
-        }
+        loaded.messages.with_text(session, |prompt, answer| {
+            for field in [
+                prompt,
+                &session.cwd.to_string_lossy(),
+                &session.id,
+                answer,
+                &crate::vscode::details(session),
+            ] {
+                row.push(b'\t');
+                append_field(&mut row, field);
+            }
+        })?;
         row.push(b'\n');
         output.write_all(&row)?;
     }
@@ -121,13 +124,13 @@ fn command(fuzzy: bool) -> io::Result<Command> {
     Ok(picker)
 }
 
-pub fn choose(sessions: &[Session], fuzzy: bool) -> io::Result<Option<(String, SelectionAction)>> {
+pub fn choose(loaded: Loaded, fuzzy: bool) -> io::Result<Option<(String, SelectionAction)>> {
     let mut child = command(fuzzy)?
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
-        if let Err(error) = write_rows(sessions, &mut stdin) {
+        if let Err(error) = write_rows(&loaded, &mut stdin) {
             if error.kind() != io::ErrorKind::BrokenPipe {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -135,6 +138,8 @@ pub fn choose(sessions: &[Session], fuzzy: bool) -> io::Result<Option<(String, S
             }
         }
     }
+    // Release the read transaction before waiting for a selection or Ctrl-R.
+    drop(loaded);
     let output = child.wait_with_output()?;
     selection(output.status, &output.stdout)
 }
