@@ -80,7 +80,7 @@ impl History {
         let (index, cursor_result, opencode_result) = thread::scope(|scope| {
             let cursor = start_scan(scope, &self.cursor_db, mode, cursor::scan);
             let opencode = start_scan(scope, &self.opencode_db, mode, opencode::scan);
-            let index = self.refresh_index(rebuild, debug)?;
+            let index = self.refresh_index(scope, rebuild, debug)?;
             if debug {
                 eprintln!("loaded file index in {:?}", started.elapsed());
             }
@@ -126,7 +126,12 @@ impl History {
         })
     }
 
-    fn refresh_index(&self, rebuild: bool, debug: bool) -> io::Result<(Entries, Messages)> {
+    fn refresh_index<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        rebuild: bool,
+        debug: bool,
+    ) -> io::Result<(Entries, Messages)> {
         let (index, mut previous) = Index::open(&self.cache_path, rebuild)?;
         if index.needs_rebuild() {
             eprintln!("Indexing local history; the first run may take a few seconds...");
@@ -135,46 +140,39 @@ impl History {
         let mut pending = Vec::new();
         let mut pending_paths = HashSet::new();
 
-        for (files, parse, archived) in self.sources() {
-            for path in files {
-                // Use the index's path key. Active Codex roots precede archives.
-                let key = path.to_string_lossy();
-                if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
-                    continue;
-                }
-                let meta = match fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(read_error(&path, error)),
-                };
-                let modified_ns = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |time| time.as_nanos());
-                let len = meta.len();
-                if previous.get(key.as_ref()).is_some_and(|entry| {
-                    entry.modified_ns == modified_ns
-                        && entry.len == len
-                        && entry
-                            .session
-                            .as_ref()
-                            .is_none_or(|s| s.archived == archived)
-                }) {
-                    let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
-                    next.insert(key, entry);
-                    continue;
-                }
-                pending_paths.insert(key.into_owned());
-                pending.push(ChangedFile {
-                    path,
-                    modified_ns,
-                    len,
-                    parse,
-                    archived,
-                });
+        self.discover_files(scope, |file| {
+            // Use the index's path key. Active Codex roots precede archives.
+            let key = file.path.to_string_lossy();
+            if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
+                return Ok(());
             }
-        }
+            let (modified_ns, len) = match file.stamp {
+                Ok(stamp) => stamp,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(read_error(&file.path, error)),
+            };
+            if previous.get(key.as_ref()).is_some_and(|entry| {
+                entry.modified_ns == modified_ns
+                    && entry.len == len
+                    && entry
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.archived == file.archived)
+            }) {
+                let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
+                next.insert(key, entry);
+                return Ok(());
+            }
+            pending_paths.insert(key.into_owned());
+            pending.push(ChangedFile {
+                path: file.path,
+                modified_ns,
+                len,
+                parse: file.parse,
+                archived: file.archived,
+            });
+            Ok(())
+        })?;
         drop(pending_paths);
         // Only stale or deleted rows remain in previous. Finish every
         // fallible source read before beginning the write transaction.
@@ -205,38 +203,101 @@ impl History {
         Ok((next, messages))
     }
 
-    fn sources(&self) -> impl Iterator<Item = (SessionFiles, FileParser, bool)> + '_ {
-        let sources: [(SessionFiles, FileParser, bool); 4] = [
-            (
-                claude::session_files(&self.claude_root),
-                claude::parse_file,
-                false,
-            ),
-            (
+    fn discover_files<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        mut visit: impl FnMut(DiscoveredFile) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Keep archive and workspace precedence independent of worker scheduling.
+        let codex = prefetch(scope, || {
+            discover(
                 codex::session_files(&self.codex_root),
                 codex::parse_file,
                 false,
-            ),
-            (
+            )
+            .chain(discover(
                 codex::session_files(&self.codex_archive_root),
                 codex::parse_file,
                 true,
-            ),
-            (
-                copilot::session_files(&self.copilot_root),
-                copilot::parse_file,
-                false,
-            ),
-        ];
-        sources
-            .into_iter()
-            .chain(self.vscode_roots.iter().map(|root| {
-                (
-                    vscode::session_files(root),
-                    vscode::parse_file as FileParser,
+            ))
+        });
+        let editors =
+            prefetch(scope, || {
+                discover(
+                    copilot::session_files(&self.copilot_root),
+                    copilot::parse_file,
                     false,
                 )
-            }))
+                .chain(self.vscode_roots.iter().flat_map(|root| {
+                    discover(vscode::session_files(root), vscode::parse_file, false)
+                }))
+            });
+        discover(
+            claude::session_files(&self.claude_root),
+            claude::parse_file,
+            false,
+        )
+        .try_for_each(&mut visit)?;
+        codex(&mut visit)?;
+        editors(&mut visit)
+    }
+}
+
+struct DiscoveredFile {
+    path: PathBuf,
+    stamp: io::Result<(u128, u64)>,
+    parse: FileParser,
+    archived: bool,
+}
+
+fn discover(
+    files: SessionFiles,
+    parse: FileParser,
+    archived: bool,
+) -> impl Iterator<Item = DiscoveredFile> {
+    files.map(move |path| DiscoveredFile {
+        stamp: fs::metadata(&path).map(|meta| {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            (modified_ns, meta.len())
+        }),
+        path,
+        parse,
+        archived,
+    })
+}
+
+// Bound how far each walker can get ahead of the index. On a read error the
+// receiver drops before the scope joins the worker, unblocking any send.
+const DISCOVERY_BUFFER: usize = 256;
+
+fn prefetch<'s, I>(
+    scope: &'s thread::Scope<'s, '_>,
+    walk: impl FnOnce() -> I + Copy + Send + 's,
+) -> impl FnOnce(&mut dyn FnMut(DiscoveredFile) -> io::Result<()>) -> io::Result<()> + 's
+where
+    I: Iterator<Item = DiscoveredFile> + 's,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(DISCOVERY_BUFFER);
+    let worker = thread::Builder::new().spawn_scoped(scope, move || {
+        for file in walk() {
+            if tx.send(file).is_err() {
+                break;
+            }
+        }
+    });
+    move |visit| match worker {
+        Ok(handle) => {
+            rx.into_iter().try_for_each(visit)?;
+            // A panicked walker must never look like a successful partial scan.
+            handle
+                .join()
+                .map_err(|_| io::Error::other("file discovery worker panicked"))
+        }
+        Err(_) => walk().try_for_each(visit),
     }
 }
 
@@ -414,6 +475,47 @@ fn merge_sessions(
 mod tests {
     use super::*;
     use crate::resume_command;
+
+    fn synthetic_files() -> impl Iterator<Item = DiscoveredFile> {
+        (0..DISCOVERY_BUFFER * 3).map(|i| DiscoveredFile {
+            path: i.to_string().into(),
+            stamp: Ok((0, i as u64)),
+            parse: |_| Ok(None),
+            archived: false,
+        })
+    }
+
+    #[test]
+    fn discovery_drains_large_streams_in_order_and_cancels_on_error() {
+        thread::scope(|scope| {
+            let first = prefetch(scope, synthetic_files);
+            let second = prefetch(scope, synthetic_files);
+            let mut count = 0;
+            first(&mut |file| {
+                assert_eq!(file.stamp?.1, count);
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count, (DISCOVERY_BUFFER * 3) as u64);
+            let error = second(&mut |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    #[test]
+    fn discovery_worker_panic_does_not_report_a_complete_scan() {
+        thread::scope(|scope| {
+            let scan = prefetch(scope, || {
+                synthetic_files().inspect(|file| {
+                    if file.path == Path::new("1") {
+                        panic!("simulated failure");
+                    }
+                })
+            });
+            assert!(scan(&mut |_| Ok(())).is_err());
+        });
+    }
 
     #[test]
     fn changed_files_skip_deletions_cache_empty_results_and_report_read_errors() {
