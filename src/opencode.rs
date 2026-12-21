@@ -1,6 +1,6 @@
 //! Read-only SQLite scanner for OpenCode v1 and v2 session databases.
 
-use crate::{open_readonly_snapshot, BorrowedStr, Session, Source};
+use crate::{open_readonly_snapshot, BorrowedStr, MessageMode, Session, Source};
 use rusqlite::{Connection, Statement};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -52,17 +52,17 @@ pub(crate) fn is_session_id(id: &str) -> bool {
     })
 }
 
-pub fn scan(database: &Path) -> io::Result<Vec<Session>> {
+pub fn scan(database: &Path, mode: MessageMode) -> io::Result<Vec<Session>> {
     if database == Path::new(":memory:") {
         return Ok(Vec::new());
     }
     let Some(connection) = open_readonly_snapshot(database)? else {
         return Ok(Vec::new());
     };
-    scan_connection(&connection)
+    scan_connection(&connection, mode)
 }
 
-fn scan_connection(connection: &Connection) -> io::Result<Vec<Session>> {
+fn scan_connection(connection: &Connection, mode: MessageMode) -> io::Result<Vec<Session>> {
     let mut tables = connection
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")
         .map_err(io::Error::other)?;
@@ -80,10 +80,16 @@ fn scan_connection(connection: &Connection) -> io::Result<Vec<Session>> {
     };
     if let Some(table) = v2_table {
         // Migration retains old v1 rows; only v2 remains authoritative after deletion or edits.
-        scan_schema(connection, table, true, tables.contains("session_part"))
-            .map_err(io::Error::other)
+        scan_schema(
+            connection,
+            table,
+            true,
+            tables.contains("session_part"),
+            mode,
+        )
+        .map_err(io::Error::other)
     } else if tables.contains("session") {
-        scan_schema(connection, "session", false, true).map_err(io::Error::other)
+        scan_schema(connection, "session", false, true, mode).map_err(io::Error::other)
     } else {
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -133,6 +139,7 @@ fn scan_schema(
     table: &str,
     v2: bool,
     has_parts: bool,
+    mode: MessageMode,
 ) -> rusqlite::Result<Vec<Session>> {
     let has_revert: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name='revert')",
@@ -152,7 +159,7 @@ fn scan_schema(
     let mut roots = connection.prepare(&sql)?;
     let mut messages = connection.prepare(if v2 {
         "SELECT id,type,CAST(data AS BLOB) FROM session_message
-         WHERE session_id=?1 AND type IN ('user','assistant')
+         WHERE session_id=?1 AND (type='user' OR (?3 AND type='assistant'))
          AND (?2 IS NULL OR seq < (SELECT seq FROM session_message WHERE session_id=?1 AND id=?2))
          ORDER BY seq,id"
     } else {
@@ -162,7 +169,8 @@ fn scan_schema(
              AND CASE WHEN json_valid(p.data) THEN json_extract(p.data,'$.type') END='compaction'
          ) ORDER BY time_created,id"
     })?;
-    let mut parts = if has_parts {
+    // V2 prompts are inline. Only answers require session_part.
+    let mut parts = if has_parts && (!v2 || mode == MessageMode::Full) {
         Some(connection.prepare(if v2 {
             "SELECT CAST(data AS BLOB) FROM session_part
              WHERE session_id=?1 AND message_id=?2 AND type='text' ORDER BY ordinal"
@@ -213,12 +221,15 @@ fn scan_schema(
             parts.as_mut(),
             v2,
             revert.as_ref().map(|revert| &*revert.message_id),
+            mode,
         )?;
         if session.preview.is_empty() {
             return Ok(None);
         }
-        if let Some(title) = row.get_ref(4)?.as_str_or_null()? {
-            session.push_search_text(title);
+        if mode == MessageMode::Full {
+            if let Some(title) = row.get_ref(4)?.as_str_or_null()? {
+                session.push_search_text(title);
+            }
         }
         Ok(Some(session))
     })?;
@@ -231,8 +242,13 @@ fn read_messages(
     mut parts: Option<&mut Statement<'_>>,
     v2: bool,
     revert: Option<&str>,
+    mode: MessageMode,
 ) -> rusqlite::Result<()> {
-    let mut rows = messages.query((&session.id, revert))?;
+    let mut rows = if v2 {
+        messages.query((&session.id, revert, mode == MessageMode::Full))?
+    } else {
+        messages.query((&session.id, revert))?
+    };
     while let Some(row) = rows.next()? {
         let Ok(bytes) = row.get_ref(2)?.as_bytes() else {
             continue;
@@ -250,7 +266,10 @@ fn read_messages(
             .or(message.role.as_deref());
         let assistant = match role {
             Some("user") => false,
-            Some("assistant") if !message.summary.is_some_and(|value| value.get() == "true") => {
+            Some("assistant")
+                if mode == MessageMode::Full
+                    && !message.summary.is_some_and(|value| value.get() == "true") =>
+            {
                 true
             }
             _ => continue,
@@ -261,7 +280,10 @@ fn read_messages(
                 let mut parts = parts.query((&session.id, id))?;
                 while let Some(part) = parts.next()? {
                     if let Ok(bytes) = part.get_ref(0)?.as_bytes() {
-                        append_part(session, bytes, assistant);
+                        append_part(session, bytes, assistant, mode);
+                        if mode == MessageMode::Preview && !session.preview.is_empty() {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -273,21 +295,24 @@ fn read_messages(
                     .and_then(|content| serde_json::from_str::<Vec<&RawValue>>(content.get()).ok())
                 {
                     for part in content {
-                        append_part(session, part.get().as_bytes(), true);
+                        append_part(session, part.get().as_bytes(), true, mode);
                     }
                 }
             } else if let Some(text) = message.text {
-                session.push_message(&text, false);
+                session.record_message(&text, false, mode);
+                if mode == MessageMode::Preview && !session.preview.is_empty() {
+                    return Ok(());
+                }
             }
         }
     }
     Ok(())
 }
 
-fn append_part(session: &mut Session, data: &[u8], assistant: bool) {
+fn append_part(session: &mut Session, data: &[u8], assistant: bool, mode: MessageMode) {
     if let Ok(part) = serde_json::from_slice::<TextPart<'_>>(data) {
         if &*part.kind == "text" && !part.synthetic && !part.ignored {
-            session.push_message(&part.text, assistant);
+            session.record_message(&part.text, assistant, mode);
         }
     }
 }
@@ -295,6 +320,14 @@ fn append_part(session: &mut Session, data: &[u8], assistant: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run every valid fixture through the picker and list paths.
+    fn scan_connection(connection: &Connection) -> io::Result<Vec<Session>> {
+        let full = super::scan_connection(connection, MessageMode::Full)?;
+        let previews = super::scan_connection(connection, MessageMode::Preview)?;
+        crate::assert_previews_match(&full, &previews);
+        Ok(full)
+    }
 
     const V2_SCHEMA: &str = "
         CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
@@ -371,6 +404,37 @@ mod tests {
             found[0].assistant_text,
             "first answer\nsecond answer\ninline tail"
         );
+    }
+
+    #[test]
+    fn preview_ignores_unreadable_answer_parts_and_skips_invalid_prompts() {
+        let connection = fixture(V2_SCHEMA);
+        connection
+            .execute_batch(
+                "INSERT INTO session_v2 VALUES ('ses_main',NULL,'/work',NULL,1000,NULL);
+             DROP TABLE session_part;
+             CREATE TABLE session_part (unsupported TEXT);",
+            )
+            .unwrap();
+        user(&connection, "ses_main", "msg_bad", 1, "invalid");
+        user(&connection, "ses_main", "msg_blank", 2, r#"{"text":" "}"#);
+        user(
+            &connection,
+            "ses_main",
+            "msg_bot",
+            3,
+            r#"{"text":"bot","synthetic":true}"#,
+        );
+        user(
+            &connection,
+            "ses_main",
+            "msg_human",
+            4,
+            r#"{"text":"hello"}"#,
+        );
+        let preview = super::scan_connection(&connection, MessageMode::Preview).unwrap();
+        assert_eq!(preview[0].preview, "hello");
+        assert!(super::scan_connection(&connection, MessageMode::Full).is_err());
     }
 
     #[test]
@@ -614,9 +678,11 @@ mod tests {
     fn readonly_scan_sees_wal_edits_and_deletion_without_creating_missing_database() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("opencode.db");
-        assert!(scan(&database).unwrap().is_empty());
+        assert!(scan(&database, MessageMode::Full).unwrap().is_empty());
         assert!(!database.exists());
-        assert!(scan(Path::new(":memory:")).unwrap().is_empty());
+        assert!(scan(Path::new(":memory:"), MessageMode::Full)
+            .unwrap()
+            .is_empty());
         let writer = Connection::open(&database).unwrap();
         writer
             .execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
@@ -632,16 +698,22 @@ mod tests {
             0,
             r#"{"text":"first prompt"}"#,
         );
-        assert_eq!(scan(&database).unwrap()[0].search_text, "first prompt");
+        assert_eq!(
+            scan(&database, MessageMode::Full).unwrap()[0].search_text,
+            "first prompt"
+        );
         writer
             .execute(
                 "UPDATE session_message SET data=?1",
                 [r#"{"text":"changed prompt"}"#],
             )
             .unwrap();
-        assert_eq!(scan(&database).unwrap()[0].search_text, "changed prompt");
+        assert_eq!(
+            scan(&database, MessageMode::Full).unwrap()[0].search_text,
+            "changed prompt"
+        );
         writer.execute("DELETE FROM session_v2", []).unwrap();
-        assert!(scan(&database).unwrap().is_empty());
+        assert!(scan(&database, MessageMode::Full).unwrap().is_empty());
     }
 
     #[test]

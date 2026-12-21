@@ -89,14 +89,39 @@ pub struct Session {
     pub vscode: Option<vscode::Context>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageMode {
+    Preview,
+    Full,
+}
+
+#[cfg(test)]
+fn assert_previews_match(full: &[Session], previews: &[Session]) {
+    // Session serialization includes all metadata and excludes search bodies.
+    assert_eq!(
+        serde_json::to_string(full).unwrap(),
+        serde_json::to_string(previews).unwrap()
+    );
+    assert!(previews
+        .iter()
+        .all(|s| s.search_text.is_empty() && s.assistant_text.is_empty()));
+}
+
 impl Session {
     /// Appends a user or assistant message, capturing the first non-blank user turn as `preview`.
     pub(crate) fn push_message(&mut self, text: &str, assistant: bool) {
+        self.record_message(text, assistant, MessageMode::Full);
+    }
+
+    fn record_message(&mut self, text: &str, assistant: bool, mode: MessageMode) {
         if text.trim().is_empty() {
             return;
         }
         if !assistant && self.preview.is_empty() {
             self.preview = text.chars().take(240).collect();
+        }
+        if mode == MessageMode::Preview {
+            return;
         }
         append_line(
             if assistant {
@@ -257,8 +282,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let history = History::from_env()?;
-    let needs_text = matches!(args.action, Action::Pick | Action::PickerRows);
-    let loaded = history.load(args.rebuild, needs_text)?;
+    let mode = match args.action {
+        Action::Pick | Action::PickerRows => MessageMode::Full,
+        _ => MessageMode::Preview,
+    };
+    let loaded = history.load(args.rebuild, mode)?;
     let sessions = &loaded.sessions;
     match &args.action {
         Action::PickerRows => {

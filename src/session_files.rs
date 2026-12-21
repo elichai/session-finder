@@ -9,6 +9,7 @@ pub(crate) struct SessionFiles {
     roots: std::vec::IntoIter<PathBuf>,
     current: Option<IntoIter>,
     accepts: fn(&Path) -> bool,
+    skip_dir: fn(&Path) -> bool,
 }
 
 impl SessionFiles {
@@ -28,7 +29,13 @@ impl SessionFiles {
                 .into_iter(),
             current: None,
             accepts,
+            skip_dir: |_| false,
         }
+    }
+
+    pub fn skip_dirs(mut self, skip: fn(&Path) -> bool) -> Self {
+        self.skip_dir = skip;
+        self
     }
 }
 
@@ -47,7 +54,9 @@ impl Iterator for SessionFiles {
                 continue;
             };
             let Ok(entry) = entry else { continue };
-            if entry.file_type().is_file() && (self.accepts)(entry.path()) {
+            if entry.file_type().is_dir() && entry.depth() > 0 && (self.skip_dir)(entry.path()) {
+                walk.skip_current_dir();
+            } else if entry.file_type().is_file() && (self.accepts)(entry.path()) {
                 return Some(entry.into_path());
             }
         }

@@ -115,6 +115,7 @@ For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](
 
 ### Claude Code
 
+- Scans projects recursively. When `<uuid>.jsonl` has a sibling `<uuid>/` directory, Session Finder skips that directory of tool results and subagent logs. An explicitly configured scan root is always visited.
 - `Ctrl-O` runs `claude --desktop --resume ID` in the recorded working directory.
 - Requires Claude Code 2.1.285 or later, Claude Desktop, and a Claude subscription. Claude rejects a session that is still running in another terminal.
 
@@ -170,7 +171,8 @@ For Codex, Cursor, and OpenCode, **Ctrl-O** and `--open` use the [`open` crate](
 
 - Claude, Codex, Copilot CLI and VS Code use a private SQLite index at `~/.cache/session-finder/index.sqlite3` on macOS and Linux. The first run builds it from the original logs. After saving it successfully, Session Finder removes the old default `index.json` only if it recognizes a version 6 Session Finder index.
 - Each run checks file sizes and modification times. Up to eight workers parse new or changed logs. A transaction saves just the changed entries and removes deleted files. If a source read fails, the previous index stays intact. Files deleted during a scan are skipped.
-- The picker loads metadata first and reads user and assistant text as it prepares results. List and resume commands skip cached message bodies. Cursor and OpenCode are read directly from their own databases. Use `Ctrl-R` to refresh an open picker.
+- Session Finder reads Cursor and OpenCode directly from their own databases in parallel with the file index refresh. Each database has its own read-only snapshot. If a worker cannot start, its scan runs on the main thread.
+- The picker searches full user and assistant text. List and resume commands skip cached message bodies and stop processing each live conversation once they find its first usable user prompt. Use `Ctrl-R` to refresh an open picker.
 - Session Finder rebuilds a missing index or a recognized database with incompatible table definitions or malformed metadata. Use `--rebuild` to reparse every file, including when the picker reports damaged message text. Full builds use a temporary database and atomic rename. A sibling `.lock` file coordinates concurrent refreshes.
 - The cache contains unencrypted messages and stays on your machine. New cache directories use mode `0700` and files use `0600`. For `SESSION_FINDER_CACHE`, choose a missing or empty file, a Session Finder SQLite index or a version 6 JSON index. Session Finder leaves the default cache alone and refuses to replace unrecognized nonempty files even with `--rebuild`.
 

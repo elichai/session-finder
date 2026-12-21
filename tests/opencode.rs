@@ -305,15 +305,38 @@ fn corrupt_opencode_database_does_not_hide_other_providers_or_create_missing_fil
     fs::write(claude.join("123e4567-e89b-12d3-a456-426614174000.jsonl"), r#"{"type":"user","sessionId":"123e4567-e89b-12d3-a456-426614174000","cwd":"/work","message":{"content":"Claude request"}}"#).unwrap();
     let corrupt = fixture.root.join("corrupt.db");
     fs::write(&corrupt, "not sqlite").unwrap();
+    let cursor = fixture.root.join("state.vscdb");
+    let writer = Connection::open(&cursor).unwrap();
+    writer.execute_batch(r#"
+        CREATE TABLE cursorDiskKV (key TEXT PRIMARY KEY, value TEXT);
+        INSERT INTO cursorDiskKV VALUES ('composerData:123e4567-e89b-12d3-a456-426614174001',
+            '{"workspaceIdentifier":{"uri":{"fsPath":"/work"}},"conversation":[{"type":1,"text":"Cursor request"}]}');
+    "#).unwrap();
     let output = fixture
         .command()
         .env("SESSION_FINDER_CLAUDE_ROOT", &claude)
+        .env("SESSION_FINDER_CURSOR_DB", &cursor)
         .env("SESSION_FINDER_OPENCODE_DB", &corrupt)
         .args(["--list"])
         .output()
         .unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("Could not read OpenCode history"));
-    assert!(success(output).contains("Claude request"));
+    let list = success(output);
+    assert!(list.contains("Claude request"));
+    assert!(list.contains("Cursor request"));
+    // The next refresh must include both live databases and the cached file.
+    let list = success(
+        fixture
+            .command()
+            .env("SESSION_FINDER_CLAUDE_ROOT", &claude)
+            .env("SESSION_FINDER_CURSOR_DB", &cursor)
+            .arg("--list")
+            .output()
+            .unwrap(),
+    );
+    assert!(list.contains("Claude request"));
+    assert!(list.contains("Cursor request"));
+    assert!(list.contains("find the café bug"));
     let missing = fixture.root.join("missing.db");
     assert!(fixture
         .command()

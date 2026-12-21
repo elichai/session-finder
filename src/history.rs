@@ -4,7 +4,7 @@ use crate::{
     cache::{CacheEntry, Entries, Index, Messages},
     claude, codex, copilot, cursor, opencode,
     session_files::SessionFiles,
-    vscode, Session, Source,
+    vscode, MessageMode, Session, Source,
 };
 use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::fs;
@@ -71,23 +71,29 @@ impl History {
     }
 
     pub fn metadata(&self) -> io::Result<Vec<Session>> {
-        Ok(self.load(false, false)?.sessions)
+        Ok(self.load(false, MessageMode::Preview)?.sessions)
     }
 
-    pub fn load(&self, rebuild: bool, needs_text: bool) -> io::Result<Loaded> {
+    pub fn load(&self, rebuild: bool, mode: MessageMode) -> io::Result<Loaded> {
         let debug = std::env::var_os("SESSION_FINDER_DEBUG").is_some();
         let started = Instant::now();
-        let (entries, messages) = self.refresh_index(rebuild, debug)?;
+        let (index, cursor_result, opencode_result) = thread::scope(|scope| {
+            let cursor = start_scan(scope, &self.cursor_db, mode, cursor::scan);
+            let opencode = start_scan(scope, &self.opencode_db, mode, opencode::scan);
+            let index = self.refresh_index(rebuild, debug)?;
+            if debug {
+                eprintln!("loaded file index in {:?}", started.elapsed());
+            }
+            Ok::<_, io::Error>((index, cursor(), opencode()))
+        })?;
+        let (entries, messages) = index;
         // List and resume commands need metadata only, even for split rollouts.
-        let messages = needs_text.then_some(messages);
-        if debug {
-            eprintln!("loaded file index in {:?}", started.elapsed());
-        }
-        let cursor_sessions = cursor::scan(&self.cursor_db).unwrap_or_else(|error| {
+        let messages = (mode == MessageMode::Full).then_some(messages);
+        let cursor_sessions = cursor_result.unwrap_or_else(|error| {
             eprintln!("Could not read Cursor history: {error}");
             Vec::new()
         });
-        let opencode_sessions = opencode::scan(&self.opencode_db).unwrap_or_else(|error| {
+        let opencode_sessions = opencode_result.unwrap_or_else(|error| {
             eprintln!("Could not read OpenCode history: {error}");
             Vec::new()
         });
@@ -231,6 +237,26 @@ impl History {
                     false,
                 )
             }))
+    }
+}
+
+// Each live provider owns its read-only connection. Defer the scan to the
+// caller if the database is absent or the OS cannot start another thread.
+fn start_scan<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    path: &'s Path,
+    mode: MessageMode,
+    scan: fn(&Path, MessageMode) -> io::Result<Vec<Session>>,
+) -> impl FnOnce() -> io::Result<Vec<Session>> + 's {
+    let read = move || scan(path, mode);
+    let worker = if path.exists() {
+        thread::Builder::new().spawn_scoped(scope, read).ok()
+    } else {
+        None
+    };
+    move || match worker {
+        Some(handle) => handle.join().expect("provider scan panicked"),
+        None => read(),
     }
 }
 
