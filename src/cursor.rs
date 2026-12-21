@@ -1,6 +1,6 @@
 //! Read-only SQLite scanner for Cursor desktop chat history (`state.vscdb`).
 
-use crate::{is_uuid, open_readonly_snapshot, BorrowedStr, Session, Source};
+use crate::{is_uuid, open_readonly_snapshot, BorrowedStr, MessageMode, Session, Source};
 use rusqlite::{Connection, Statement};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -115,14 +115,14 @@ fn absolute_path(path: &str) -> Option<PathBuf> {
     path.is_absolute().then_some(path)
 }
 
-pub fn scan(database: &Path) -> io::Result<Vec<Session>> {
+pub fn scan(database: &Path, mode: MessageMode) -> io::Result<Vec<Session>> {
     let Some(connection) = open_readonly_snapshot(database)? else {
         return Ok(Vec::new());
     };
-    scan_connection(&connection).map_err(io::Error::other)
+    scan_connection(&connection, mode).map_err(io::Error::other)
 }
 
-fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
+fn scan_connection(connection: &Connection, mode: MessageMode) -> rusqlite::Result<Vec<Session>> {
     let has_headers = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='composerHeaders')",
         [],
@@ -191,7 +191,10 @@ fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
             .and_then(|raw| serde_json::from_str::<Vec<&RawValue>>(raw.get()).ok())
         {
             for part in parts {
-                append_bubble(&mut session, part, &mut bubbles)?;
+                append_bubble(&mut session, part, &mut bubbles, mode)?;
+                if mode == MessageMode::Preview && !session.preview.is_empty() {
+                    return Ok(Some(session));
+                }
             }
         }
         if session.preview.is_empty() {
@@ -213,6 +216,7 @@ fn append_bubble(
     session: &mut Session,
     part: &RawValue,
     bubbles: &mut Statement<'_>,
+    mode: MessageMode,
 ) -> rusqlite::Result<()> {
     let Ok(bubble) = serde_json::from_str::<Bubble<'_>>(part.get()) else {
         return Ok(());
@@ -221,7 +225,7 @@ fn append_bubble(
         return Ok(());
     }
     if let Some(text) = bubble.text {
-        session.push_message(&text, bubble.kind == 2);
+        session.record_message(&text, bubble.kind == 2, mode);
     } else if let Some(bubble_id) = bubble.bubble_id {
         let key = format!("bubbleId:{}:{bubble_id}", session.id);
         let mut rows = bubbles.query([key])?;
@@ -237,7 +241,7 @@ fn append_bubble(
             ..
         }) = serde_json::from_slice(bytes)
         {
-            session.push_message(&text, kind == 2);
+            session.record_message(&text, kind == 2, mode);
         }
     }
     Ok(())
@@ -246,6 +250,14 @@ fn append_bubble(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run every valid fixture through the picker and list paths.
+    fn scan_connection(connection: &Connection) -> rusqlite::Result<Vec<Session>> {
+        let full = super::scan_connection(connection, MessageMode::Full)?;
+        let previews = super::scan_connection(connection, MessageMode::Preview)?;
+        crate::assert_previews_match(&full, &previews);
+        Ok(full)
+    }
 
     fn fixture() -> Connection {
         let connection = Connection::open_in_memory().unwrap();
@@ -337,6 +349,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_stops_before_a_failing_bubble_lookup() {
+        let connection = Connection::open_in_memory().unwrap();
+        // Evaluating the last bubble's value raises SQLite integer overflow.
+        connection.execute_batch(r#"
+            CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO kv VALUES ('composerData:123e4567-e89b-12d3-a456-426614174000',
+                '{"workspaceIdentifier":{"uri":{"fsPath":"/work"}},"conversation":[
+                    {"type":2,"text":"answer"},{"type":1,"text":" "},
+                    {"type":1,"text":"prompt"},{"type":1,"bubbleId":"tail"}]}');
+            INSERT INTO kv VALUES ('bubbleId:123e4567-e89b-12d3-a456-426614174000:tail',NULL);
+            CREATE VIEW cursorDiskKV AS SELECT key,coalesce(value,abs(-9223372036854775808)) AS value FROM kv;
+        "#).unwrap();
+        let preview = super::scan_connection(&connection, MessageMode::Preview).unwrap();
+        assert_eq!(preview[0].preview, "prompt");
+        assert!(super::scan_connection(&connection, MessageMode::Full).is_err());
+    }
+
+    #[test]
     fn collecting_sessions_preserves_sql_errors() {
         let connection = fixture();
         let id = "123e4567-e89b-12d3-a456-426614174000";
@@ -398,7 +428,7 @@ mod tests {
     fn readonly_scan_sees_committed_wal_changes_and_missing_database_is_empty() {
         let root = tempfile::tempdir().unwrap();
         let database = root.path().join("state.vscdb");
-        assert!(scan(&database).unwrap().is_empty());
+        assert!(scan(&database, MessageMode::Full).unwrap().is_empty());
         assert!(!database.exists());
         let writer = Connection::open(&database).unwrap();
         writer
@@ -413,10 +443,16 @@ mod tests {
             format!("composerData:{id}"),
             r#"{"workspaceIdentifier":{"uri":{"fsPath":"/work"}},"conversation":[{"type":1,"text":"first"}]}"#
         )).unwrap();
-        assert_eq!(scan(&database).unwrap()[0].search_text, "first");
+        assert_eq!(
+            scan(&database, MessageMode::Full).unwrap()[0].search_text,
+            "first"
+        );
         writer.execute("UPDATE cursorDiskKV SET value=?1", [
             r#"{"workspaceIdentifier":{"uri":{"fsPath":"/work"}},"conversation":[{"type":1,"text":"changed"}]}"#
         ]).unwrap();
-        assert_eq!(scan(&database).unwrap()[0].search_text, "changed");
+        assert_eq!(
+            scan(&database, MessageMode::Full).unwrap()[0].search_text,
+            "changed"
+        );
     }
 }

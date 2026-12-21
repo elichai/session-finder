@@ -55,6 +55,17 @@ pub fn session_files(root: &Path) -> SessionFiles {
                 .file_stem()
                 .is_some_and(|stem| is_uuid(&stem.to_string_lossy()))
     })
+    // A session's tool results and subagent logs live in <uuid>/ beside
+    // <uuid>.jsonl. A UUID alone can also name a regular project directory.
+    .skip_dirs(|path| {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_uuid)
+            && path
+                .with_extension("jsonl")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+    })
 }
 
 pub fn parse_file(path: &Path) -> io::Result<Option<Session>> {
@@ -150,6 +161,20 @@ fn parse_timestamp(value: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_only_companion_directories_and_never_the_requested_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("123e4567-e89b-12d3-a456-426614174000");
+        let companion = project.join("nested/123e4567-e89b-12d3-a456-426614174001");
+        let log = companion.with_extension("jsonl");
+        let inner = companion.join("subagents/123e4567-e89b-12d3-a456-426614174002.jsonl");
+        fs::create_dir_all(inner.parent().unwrap()).unwrap();
+        fs::write(&log, "").unwrap();
+        fs::write(&inner, "").unwrap();
+        assert_eq!(session_files(temp.path()).collect::<Vec<_>>(), [log]);
+        assert_eq!(session_files(&companion).collect::<Vec<_>>(), [inner]);
+    }
 
     #[test]
     fn read_errors_do_not_return_a_partial_session() {

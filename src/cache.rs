@@ -4,19 +4,21 @@ use crate::Session;
 use rusqlite::{Connection, ErrorCode, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const APPLICATION_ID: i32 = i32::from_be_bytes(*b"SFIX");
-// Bump when the schema or provider parsing policy changes.
+// Bump for incompatible changes to a released schema or parsing policy.
 const VERSION: i32 = 1;
 
 // Use the same DDL for creation and validation. SQLite stores CREATE TABLE
 // without the final semicolon. Even a formatting change can cause a rebuild.
 const ENTRIES: &str = "CREATE TABLE entries(
-                    id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE,
+                    id INTEGER PRIMARY KEY, path BLOB NOT NULL UNIQUE,
                     metadata BLOB NOT NULL, has_text INTEGER NOT NULL
                  )";
 const MESSAGES: &str = "CREATE TABLE messages(
@@ -31,7 +33,7 @@ pub(crate) struct CacheEntry {
     pub session: Option<Session>,
 }
 
-pub(crate) type Entries = HashMap<String, CacheEntry>;
+pub(crate) type Entries = HashMap<PathBuf, CacheEntry>;
 
 // Both v6 writers serialized this object. We only use it to identify the
 // cache. All indexed content comes from the original files.
@@ -41,7 +43,7 @@ pub(crate) fn is_legacy_index(path: &Path) -> bool {
     struct Legacy {
         version: u8,
         #[serde(rename = "entries")]
-        _entries: Entries,
+        _entries: HashMap<String, CacheEntry>,
     }
     if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
         return false;
@@ -193,7 +195,8 @@ fn read_index(db: &Connection) -> rusqlite::Result<Option<Entries>> {
     if tables != 2 {
         return Ok(None);
     }
-    let mut entries = Entries::new();
+    let count: i64 = db.query_row("SELECT count(*) FROM entries", [], |row| row.get(0))?;
+    let mut entries = Entries::with_capacity(usize::try_from(count).unwrap_or(0));
     let mut stmt = db.prepare("SELECT id, path, metadata, has_text FROM entries")?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
@@ -206,7 +209,12 @@ fn read_index(db: &Connection) -> rusqlite::Result<Option<Entries>> {
             };
             session.cached_text_id = Some(row.get(0)?);
         }
-        entries.insert(row.get(1)?, entry);
+        // Keep Unix paths byte-exact, including names that aren't UTF-8.
+        let path = PathBuf::from(OsStr::from_bytes(row.get_ref(1)?.as_blob()?));
+        if entries.insert(path, entry).is_some() {
+            // SQLite compares raw bytes, while Path ignores redundant separators.
+            return Ok(None);
+        }
     }
     Ok(Some(entries))
 }
@@ -228,20 +236,23 @@ fn update(
     {
         let mut delete = tx.prepare("DELETE FROM entries WHERE path=?1")?;
         for path in removed.keys() {
-            delete.execute([path])?;
+            delete.execute([path.as_os_str().as_bytes()])?;
         }
         let mut insert =
             tx.prepare("INSERT INTO entries(path,metadata,has_text) VALUES(?1,?2,?3)")?;
         let mut text = tx.prepare("INSERT INTO messages(id,prompt,answer) VALUES(?1,?2,?3)")?;
+        let mut metadata = Vec::new();
         for (path, entry) in changed {
             let session = entry
                 .session
                 .as_ref()
                 .filter(|s| !s.search_text.is_empty() || !s.assistant_text.is_empty());
+            metadata.clear();
+            serde_json::to_writer(&mut metadata, entry)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
             insert.execute((
-                path,
-                serde_json::to_vec(entry)
-                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?,
+                path.as_os_str().as_bytes(),
+                metadata.as_slice(),
                 session.is_some(),
             ))?;
             if let Some(s) = session {
@@ -291,5 +302,33 @@ impl Messages {
             session.cached_text_id = None;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinct_non_utf8_paths_round_trip_and_delete_independently() {
+        // Exercise Unix path bytes even on filesystems that reject these names.
+        let a = Path::new(OsStr::from_bytes(b"/logs/\xfe/rollout.jsonl"));
+        let b = Path::new(OsStr::from_bytes(b"/logs/\xff/rollout.jsonl"));
+        let entry = |len| CacheEntry {
+            modified_ns: 0,
+            len,
+            session: None,
+        };
+        let changed = Entries::from([(a.to_owned(), entry(1)), (b.to_owned(), entry(2))]);
+        let mut db = Connection::open_in_memory().unwrap();
+        update(&mut db, &Entries::new(), &changed, true).unwrap();
+        let mut entries = read_index(&db).unwrap().unwrap();
+        assert_eq!(entries[a].len, 1);
+        assert_eq!(entries[b].len, 2);
+        entries.remove(b);
+        update(&mut db, &entries, &Entries::new(), false).unwrap();
+        let remaining = read_index(&db).unwrap().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[b].len, 2);
     }
 }

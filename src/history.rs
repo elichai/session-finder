@@ -4,9 +4,9 @@ use crate::{
     cache::{CacheEntry, Entries, Index, Messages},
     claude, codex, copilot, cursor, opencode,
     session_files::SessionFiles,
-    vscode, Session, Source,
+    vscode, MessageMode, Session, Source,
 };
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -71,23 +71,29 @@ impl History {
     }
 
     pub fn metadata(&self) -> io::Result<Vec<Session>> {
-        Ok(self.load(false, false)?.sessions)
+        Ok(self.load(false, MessageMode::Preview)?.sessions)
     }
 
-    pub fn load(&self, rebuild: bool, needs_text: bool) -> io::Result<Loaded> {
+    pub fn load(&self, rebuild: bool, mode: MessageMode) -> io::Result<Loaded> {
         let debug = std::env::var_os("SESSION_FINDER_DEBUG").is_some();
         let started = Instant::now();
-        let (entries, messages) = self.refresh_index(rebuild, debug)?;
+        let (index, cursor_result, opencode_result) = thread::scope(|scope| {
+            let cursor = start_scan(scope, &self.cursor_db, mode, cursor::scan);
+            let opencode = start_scan(scope, &self.opencode_db, mode, opencode::scan);
+            let index = self.refresh_index(scope, rebuild, debug)?;
+            if debug {
+                eprintln!("loaded file index in {:?}", started.elapsed());
+            }
+            Ok::<_, io::Error>((index, cursor(), opencode()))
+        })?;
+        let (entries, messages) = index;
         // List and resume commands need metadata only, even for split rollouts.
-        let messages = needs_text.then_some(messages);
-        if debug {
-            eprintln!("loaded file index in {:?}", started.elapsed());
-        }
-        let cursor_sessions = cursor::scan(&self.cursor_db).unwrap_or_else(|error| {
+        let messages = (mode == MessageMode::Full).then_some(messages);
+        let cursor_sessions = cursor_result.unwrap_or_else(|error| {
             eprintln!("Could not read Cursor history: {error}");
             Vec::new()
         });
-        let opencode_sessions = opencode::scan(&self.opencode_db).unwrap_or_else(|error| {
+        let opencode_sessions = opencode_result.unwrap_or_else(|error| {
             eprintln!("Could not read OpenCode history: {error}");
             Vec::new()
         });
@@ -99,7 +105,7 @@ impl History {
                 .filter_map(|(path, entry)| {
                     entry.session.map(|mut session| {
                         if session.source == Source::VsCode {
-                            workspaces.resolve_context(Path::new(&path), &mut session);
+                            workspaces.resolve_context(&path, &mut session);
                         }
                         session
                     })
@@ -120,56 +126,56 @@ impl History {
         })
     }
 
-    fn refresh_index(&self, rebuild: bool, debug: bool) -> io::Result<(Entries, Messages)> {
+    fn refresh_index<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        rebuild: bool,
+        debug: bool,
+    ) -> io::Result<(Entries, Messages)> {
         let (index, mut previous) = Index::open(&self.cache_path, rebuild)?;
         if index.needs_rebuild() {
             eprintln!("Indexing local history; the first run may take a few seconds...");
         }
-        let mut next = HashMap::with_capacity(previous.len());
-        let mut pending = Vec::new();
-        let mut pending_paths = HashSet::new();
+        let mut next = Entries::with_capacity(previous.len());
+        // The number of changes is unknown and usually zero.
+        let mut pending = HashMap::new();
 
-        for (files, parse, archived) in self.sources() {
-            for path in files {
-                // Use the index's path key. Active Codex roots precede archives.
-                let key = path.to_string_lossy();
-                if next.contains_key(key.as_ref()) || pending_paths.contains(key.as_ref()) {
-                    continue;
+        self.discover_files(scope, |file| {
+            // Use the index's path key. Active Codex roots precede archives.
+            let key = file.path.as_path();
+            if next.contains_key(key) || pending.contains_key(key) {
+                return Ok(());
+            }
+            let (modified_ns, len) = match file.stamp {
+                Ok(stamp) => stamp,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(read_error(&file.path, error)),
+            };
+            if let Some((old_path, entry)) = previous.remove_entry(key) {
+                if entry.modified_ns == modified_ns
+                    && entry.len == len
+                    && entry
+                        .session
+                        .as_ref()
+                        .is_none_or(|s| s.archived == file.archived)
+                {
+                    next.insert(old_path, entry);
+                    return Ok(());
                 }
-                let meta = match fs::metadata(&path) {
-                    Ok(meta) => meta,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(read_error(&path, error)),
-                };
-                let modified_ns = meta
-                    .modified()
-                    .ok()
-                    .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |time| time.as_nanos());
-                let len = meta.len();
-                if previous.get(key.as_ref()).is_some_and(|entry| {
-                    entry.modified_ns == modified_ns
-                        && entry.len == len
-                        && entry
-                            .session
-                            .as_ref()
-                            .is_none_or(|s| s.archived == archived)
-                }) {
-                    let (key, entry) = previous.remove_entry(key.as_ref()).unwrap();
-                    next.insert(key, entry);
-                    continue;
-                }
-                pending_paths.insert(key.into_owned());
-                pending.push(ChangedFile {
-                    path,
+                // A changed row must be deleted using its exact stored bytes.
+                previous.insert(old_path, entry);
+            }
+            pending.insert(
+                file.path,
+                ChangedFile {
                     modified_ns,
                     len,
-                    parse,
-                    archived,
-                });
-            }
-        }
-        drop(pending_paths);
+                    parse: file.parse,
+                    archived: file.archived,
+                },
+            );
+            Ok(())
+        })?;
         // Only stale or deleted rows remain in previous. Finish every
         // fallible source read before beginning the write transaction.
         let mut changed = Entries::with_capacity(pending.len());
@@ -195,49 +201,134 @@ impl History {
         if !changed.is_empty() {
             eprintln!("Indexed {} changed session files.", changed.len());
         }
+        if next.is_empty() {
+            return Ok((changed, messages));
+        }
         next.extend(changed);
         Ok((next, messages))
     }
 
-    fn sources(&self) -> impl Iterator<Item = (SessionFiles, FileParser, bool)> + '_ {
-        let sources: [(SessionFiles, FileParser, bool); 4] = [
-            (
-                claude::session_files(&self.claude_root),
-                claude::parse_file,
-                false,
-            ),
-            (
+    fn discover_files<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        mut visit: impl FnMut(DiscoveredFile) -> io::Result<()>,
+    ) -> io::Result<()> {
+        // Keep archive and workspace precedence independent of worker scheduling.
+        let codex = prefetch(scope, || {
+            discover(
                 codex::session_files(&self.codex_root),
                 codex::parse_file,
                 false,
-            ),
-            (
+            )
+            .chain(discover(
                 codex::session_files(&self.codex_archive_root),
                 codex::parse_file,
                 true,
-            ),
-            (
-                copilot::session_files(&self.copilot_root),
-                copilot::parse_file,
-                false,
-            ),
-        ];
-        sources
-            .into_iter()
-            .chain(self.vscode_roots.iter().map(|root| {
-                (
-                    vscode::session_files(root),
-                    vscode::parse_file as FileParser,
+            ))
+        });
+        let editors =
+            prefetch(scope, || {
+                discover(
+                    copilot::session_files(&self.copilot_root),
+                    copilot::parse_file,
                     false,
                 )
-            }))
+                .chain(self.vscode_roots.iter().flat_map(|root| {
+                    discover(vscode::session_files(root), vscode::parse_file, false)
+                }))
+            });
+        discover(
+            claude::session_files(&self.claude_root),
+            claude::parse_file,
+            false,
+        )
+        .try_for_each(&mut visit)?;
+        codex(&mut visit)?;
+        editors(&mut visit)
+    }
+}
+
+struct DiscoveredFile {
+    path: PathBuf,
+    stamp: io::Result<(u128, u64)>,
+    parse: FileParser,
+    archived: bool,
+}
+
+fn discover(
+    files: SessionFiles,
+    parse: FileParser,
+    archived: bool,
+) -> impl Iterator<Item = DiscoveredFile> {
+    files.map(move |path| DiscoveredFile {
+        stamp: fs::metadata(&path).map(|meta| {
+            let modified_ns = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |time| time.as_nanos());
+            (modified_ns, meta.len())
+        }),
+        path,
+        parse,
+        archived,
+    })
+}
+
+// Bound how far each walker can get ahead of the index. On a read error the
+// receiver drops before the scope joins the worker, unblocking any send.
+const DISCOVERY_BUFFER: usize = 256;
+
+fn prefetch<'s, I>(
+    scope: &'s thread::Scope<'s, '_>,
+    walk: impl FnOnce() -> I + Copy + Send + 's,
+) -> impl FnOnce(&mut dyn FnMut(DiscoveredFile) -> io::Result<()>) -> io::Result<()> + 's
+where
+    I: Iterator<Item = DiscoveredFile> + 's,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(DISCOVERY_BUFFER);
+    let worker = thread::Builder::new().spawn_scoped(scope, move || {
+        for file in walk() {
+            if tx.send(file).is_err() {
+                break;
+            }
+        }
+    });
+    move |visit| match worker {
+        Ok(handle) => {
+            rx.into_iter().try_for_each(visit)?;
+            // A panicked walker must never look like a successful partial scan.
+            handle
+                .join()
+                .map_err(|_| io::Error::other("file discovery worker panicked"))
+        }
+        Err(_) => walk().try_for_each(visit),
+    }
+}
+
+// Each live provider owns its read-only connection. Defer the scan to the
+// caller if the database is absent or the OS cannot start another thread.
+fn start_scan<'s>(
+    scope: &'s thread::Scope<'s, '_>,
+    path: &'s Path,
+    mode: MessageMode,
+    scan: fn(&Path, MessageMode) -> io::Result<Vec<Session>>,
+) -> impl FnOnce() -> io::Result<Vec<Session>> + 's {
+    let read = move || scan(path, mode);
+    let worker = if path.exists() {
+        thread::Builder::new().spawn_scoped(scope, read).ok()
+    } else {
+        None
+    };
+    move || match worker {
+        Some(handle) => handle.join().expect("provider scan panicked"),
+        None => read(),
     }
 }
 
 type FileParser = fn(&Path) -> io::Result<Option<Session>>;
 
 struct ChangedFile {
-    path: PathBuf,
     modified_ns: u128,
     len: u64,
     parse: FileParser,
@@ -252,12 +343,12 @@ fn read_error(path: &Path, error: io::Error) -> io::Error {
 }
 
 impl ChangedFile {
-    fn read(self, debug: bool) -> io::Result<Option<(String, CacheEntry)>> {
+    fn read(self, path: PathBuf, debug: bool) -> io::Result<Option<(PathBuf, CacheEntry)>> {
         let started = debug.then(Instant::now);
-        let mut session = match (self.parse)(&self.path) {
+        let mut session = match (self.parse)(&path) {
             Ok(session) => session,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(read_error(&self.path, error)),
+            Err(error) => return Err(read_error(&path, error)),
         };
         if let Some(session) = &mut session {
             session.archived = self.archived;
@@ -267,11 +358,11 @@ impl ChangedFile {
                 "parsed {} bytes in {:?}: {}",
                 self.len,
                 started.elapsed(),
-                self.path.display()
+                path.display()
             );
         }
         Ok(Some((
-            self.path.to_string_lossy().into_owned(),
+            path,
             CacheEntry {
                 modified_ns: self.modified_ns,
                 len: self.len,
@@ -282,13 +373,13 @@ impl ChangedFile {
 }
 
 fn parse_changed(
-    files: Vec<ChangedFile>,
+    files: HashMap<PathBuf, ChangedFile>,
     debug: bool,
-    entries: &mut HashMap<String, CacheEntry>,
+    entries: &mut Entries,
 ) -> io::Result<()> {
     if files.len() < 2 {
-        for file in files {
-            entries.extend(file.read(debug)?);
+        for (path, file) in files {
+            entries.extend(file.read(path, debug)?);
         }
         return Ok(());
     }
@@ -297,14 +388,13 @@ fn parse_changed(
     let cpus = thread::available_parallelism().map_or(1, usize::from);
     let workers = files.len().min(cpus).min(8);
 
-    // Pair each job with its own output slot. Only claiming the next job
-    // needs a lock, and the results stay in discovery order.
+    // Each job owns its output slot. Only claiming the next job needs a lock.
     let mut results = Vec::with_capacity(files.len());
     results.resize_with(files.len(), || Ok(None));
     let queue = Mutex::new(files.into_iter().zip(&mut results));
     let worker = || {
-        for (file, slot) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
-            *slot = file.read(debug);
+        for ((path, file), slot) in std::iter::from_fn(|| queue.lock().unwrap().next()) {
+            *slot = file.read(path, debug);
         }
     };
 
@@ -341,7 +431,8 @@ fn merge_sessions(
     let mut merged: HashMap<(Source, String), Session> =
         HashMap::with_capacity(parts.size_hint().1.unwrap_or(0));
     for mut part in parts {
-        let key = (part.source, part.id.clone());
+        // The map owns the ID during merging. Put it back before sorting.
+        let key = (part.source, std::mem::take(&mut part.id));
         let existing = match merged.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(part);
@@ -371,15 +462,17 @@ fn merge_sessions(
             }
         }
     }
-    let mut sessions: Vec<_> = merged
-        .into_values()
-        .filter(|session| {
-            session.source != Source::VsCode
-                || session.cached_text_id.is_some()
-                || !session.search_text.is_empty()
-                || !session.assistant_text.is_empty()
-        })
-        .collect();
+    let mut sessions = Vec::with_capacity(merged.len());
+    for ((_, id), mut session) in merged {
+        if session.source != Source::VsCode
+            || session.cached_text_id.is_some()
+            || !session.search_text.is_empty()
+            || !session.assistant_text.is_empty()
+        {
+            session.id = id;
+            sessions.push(session);
+        }
+    }
     sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
     Ok(sessions)
 }
@@ -389,28 +482,73 @@ mod tests {
     use super::*;
     use crate::resume_command;
 
+    fn synthetic_files() -> impl Iterator<Item = DiscoveredFile> {
+        (0..DISCOVERY_BUFFER * 3).map(|i| DiscoveredFile {
+            path: i.to_string().into(),
+            stamp: Ok((0, i as u64)),
+            parse: |_| Ok(None),
+            archived: false,
+        })
+    }
+
+    #[test]
+    fn discovery_drains_large_streams_in_order_and_cancels_on_error() {
+        thread::scope(|scope| {
+            let first = prefetch(scope, synthetic_files);
+            let second = prefetch(scope, synthetic_files);
+            let mut count = 0;
+            first(&mut |file| {
+                assert_eq!(file.stamp?.1, count);
+                count += 1;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(count, (DISCOVERY_BUFFER * 3) as u64);
+            let error = second(&mut |_| Err(io::ErrorKind::PermissionDenied.into())).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    #[test]
+    fn discovery_worker_panic_does_not_report_a_complete_scan() {
+        thread::scope(|scope| {
+            let scan = prefetch(scope, || {
+                synthetic_files().inspect(|file| {
+                    if file.path == Path::new("1") {
+                        panic!("simulated failure");
+                    }
+                })
+            });
+            assert!(scan(&mut |_| Ok(())).is_err());
+        });
+    }
+
     #[test]
     fn changed_files_skip_deletions_cache_empty_results_and_report_read_errors() {
-        let job = |name: &str, parse| ChangedFile {
-            path: name.into(),
-            modified_ns: 1,
-            len: 2,
-            parse,
-            archived: false,
+        let job = |name: &str, parse| {
+            (
+                PathBuf::from(name),
+                ChangedFile {
+                    modified_ns: 1,
+                    len: 2,
+                    parse,
+                    archived: false,
+                },
+            )
         };
-        let jobs = vec![
+        let jobs = HashMap::from([
             job("empty", |_| Ok(None)),
             job("deleted", |_| Err(io::ErrorKind::NotFound.into())),
-        ];
+        ]);
         let mut entries = HashMap::new();
         parse_changed(jobs, false, &mut entries).unwrap();
         assert_eq!(entries.len(), 1);
-        assert!(entries["empty"].session.is_none());
+        assert!(entries[Path::new("empty")].session.is_none());
 
-        let jobs = vec![
+        let jobs = HashMap::from([
             job("empty", |_| Ok(None)),
             job("denied", |_| Err(io::ErrorKind::PermissionDenied.into())),
-        ];
+        ]);
         let error = parse_changed(jobs, false, &mut entries).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("denied"));
@@ -439,6 +577,7 @@ mod tests {
         for parts in [vec![empty.clone(), attached.clone()], vec![attached, empty]] {
             let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
             assert_eq!(merged.len(), 1);
+            assert_eq!(merged[0].id, "11111111-2222-4333-8444-555555555555");
             assert_eq!(resume_command(&merged[0]).unwrap(), "code '/work'");
         }
     }
@@ -473,6 +612,7 @@ mod tests {
         ];
         let merged = merge_sessions(Some(&Messages::default()), parts).unwrap();
         assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].id, "same");
         assert_eq!(merged[0].cwd, PathBuf::from("/new"));
         assert!(merged[0].search_text.contains("earlier words"));
         assert!(merged[0].search_text.contains("later words"));

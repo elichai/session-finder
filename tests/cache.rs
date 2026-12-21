@@ -1,5 +1,6 @@
 use rusqlite::Connection;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -192,14 +193,14 @@ fn an_update_rolls_back_on_error_and_leaves_unchanged_rows_alone() {
     let prior: String = db
         .query_row(
             "SELECT prompt FROM entries JOIN messages USING(id) WHERE path=?1",
-            [old.to_str().unwrap()],
+            [old.as_os_str().as_bytes()],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(prior.trim(), "before");
     db.execute_batch(
         "DROP TRIGGER reject_write;
-        CREATE TRIGGER preserve BEFORE DELETE ON entries WHEN old.path LIKE '%rollout-two.jsonl'
+        CREATE TRIGGER preserve BEFORE DELETE ON entries WHEN CAST(old.path AS TEXT) LIKE '%rollout-two.jsonl'
         BEGIN SELECT RAISE(ABORT,'touched unchanged row'); END;",
     )
     .unwrap();
@@ -222,6 +223,7 @@ fn bad_metadata_and_unknown_versions_rebuild_but_unrelated_databases_are_protect
     let path = index(home);
     for sql in [
         "UPDATE entries SET metadata=X'FF'",
+        "UPDATE entries SET path=CAST(path AS TEXT)",
         "PRAGMA user_version=99",
         "DROP TABLE messages",
         "ALTER TABLE entries RENAME COLUMN metadata TO old_metadata",
